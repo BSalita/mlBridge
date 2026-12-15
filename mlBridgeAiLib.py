@@ -547,6 +547,140 @@ def shard_batch_iterator(files: List[pathlib.Path], batch_size: int):
             yield xb_cont, xb_cat, yb
 
 
+# How shard files reach the GPU in sequential (non-resident) shard training:
+#   'prefetch' (default): read each whole shard into host memory on a thread
+#       (iter_shard_data), slice batches and copy each one to the device.
+#   'staged': copy batches straight from the memory-mapped shard into four
+#       reusable pinned host buffers on a thread, and move each to the device on
+#       a separate CUDA stream while the previous batch trains
+#       (staged_shard_batches). Same batches, same values, same order: the loss
+#       and every weight match 'prefetch' exactly. Measured 2026-12-15:
+#       acbl-pipeline data/acbl-pipeline-speedups/README.md.
+# Pass shard_loader= to train_model_from_shards, or set MLBRIDGE_SHARD_LOADER.
+# 'staged' needs CUDA and shard files; otherwise 'prefetch' is used.
+SHARD_LOADERS = ('prefetch', 'staged')
+
+
+def _resolve_shard_loader(shard_loader: Optional[str], files: List[Any], device: str) -> str:
+    choice = shard_loader or __import__('os').environ.get('MLBRIDGE_SHARD_LOADER', 'prefetch')
+    if choice not in SHARD_LOADERS:
+        raise ValueError(f"shard_loader must be one of {SHARD_LOADERS}, got {choice!r}")
+    if choice == 'staged' and (
+        device == 'cpu' or not torch.cuda.is_available()
+        or any(isinstance(f, dict) for f in files)
+    ):
+        return 'prefetch'
+    return choice
+
+
+def _staged_source(files: List[pathlib.Path], batch_size: int):
+    # Batches of load_shard_data(shard) as views of the memory-mapped file.
+    for f in files:
+        try:
+            payload = torch.load(f, map_location='cpu', mmap=True)
+        except RuntimeError:
+            payload = f  # not a zip-format file: read it whole
+        X_cont, X_cat, y = load_shard_data(payload)
+        if X_cont is None or y is None or X_cont.shape[0] != y.shape[0]:
+            raise ValueError(f"{f}: X_cont and y must have the same row count")
+        if X_cat is not None and X_cat.shape[0] != X_cont.shape[0]:
+            raise ValueError(f"{f}: X_cat and X_cont must have the same row count")
+        for i in range(0, X_cont.shape[0], batch_size):
+            yield tuple(None if t is None else t[i:i + batch_size] for t in (X_cont, X_cat, y))
+        del X_cont, X_cat, y, payload
+
+
+def staged_shard_batches(
+    files: List[pathlib.Path],
+    batch_size: int,
+    device: Union[str, torch.device] = 'cuda',
+    slots: int = 4,
+    separate_stream: bool = True,
+):
+    """
+    Purpose:
+        Yield the same (xb_cont, xb_cat, yb) batches as shard_batch_iterator,
+        already on the CUDA device. A thread copies each batch from the
+        memory-mapped shard into one of `slots` reusable pinned host buffers;
+        the device copy runs on its own stream (separate_stream) while the
+        previous batch trains. No whole shard is held in host memory.
+
+    Notes:
+        Batches restart at each file, as in shard_batch_iterator. Consume the
+        batches on the stream that was current when iteration began. All shards
+        must have the same column counts and dtypes. Pinned memory is
+        slots * batch_size * bytes per row.
+    """
+    from collections import deque
+    from concurrent.futures import ThreadPoolExecutor
+    from itertools import chain
+
+    if slots < 1 or batch_size < 1:
+        raise ValueError("slots and batch_size must be positive")
+    device = torch.device(device)
+    if device.type != 'cuda':
+        raise ValueError("staged_shard_batches needs a CUDA device")
+    source = _staged_source(files, batch_size)
+    first = next(source, None)
+    if first is None:
+        return
+
+    def signature(batch):
+        return tuple(None if t is None else (t.dtype, tuple(t.shape[1:])) for t in batch)
+
+    schema = signature(first)
+
+    def allocate():
+        return tuple(None if spec is None else torch.empty(
+            (batch_size, *spec[1]), dtype=spec[0], pin_memory=True
+        ) for spec in schema)
+
+    def fill(buf, batch):
+        for dest, src in zip(buf, batch):
+            if src is not None:
+                dest[:src.shape[0]].copy_(src)
+        return batch[0].shape[0]
+
+    main = torch.cuda.current_stream(device)
+    copy = torch.cuda.Stream(device=device) if separate_stream else main
+    ring = deque()
+    with ThreadPoolExecutor(1, thread_name_prefix='stage-shards') as pool:
+        def enqueue(buf, batch):
+            if signature(batch) != schema:
+                raise ValueError("All shards must have the same columns and dtypes")
+            ring.append((buf, pool.submit(fill, buf, batch)))
+
+        seq = chain((first,), source)
+        del first
+        try:
+            for _ in range(slots):
+                batch = next(seq, None)
+                if batch is None:
+                    break
+                enqueue(allocate(), batch)
+            while ring:
+                buf, job = ring.popleft()
+                count = job.result()
+                with torch.cuda.stream(copy):
+                    out = tuple(None if t is None else t[:count].to(device, non_blocking=True) for t in buf)
+                    done = copy.record_event()
+                main.wait_event(done)
+                if copy != main:
+                    for t in out:
+                        if t is not None:
+                            t.record_stream(main)
+                yield out
+                del out
+                # The pinned slot may be refilled only after its copy finished.
+                done.synchronize()
+                batch = next(seq, None)
+                if batch is not None:
+                    enqueue(buf, batch)
+        finally:
+            copy.synchronize()
+            source.close()
+
+
 def resident_shard_iter_fn(files: List[pathlib.Path], batch_size: int, device: str):
     """
     Purpose:
@@ -3611,6 +3745,7 @@ def train_model_regression_from_shards(
     shards: Optional[List[Dict[str, Any]]] = None,
     shuffle: bool = False,
     lr_schedule: Optional[str] = None,
+    shard_loader: Optional[str] = None,
 ) -> Tuple[Any, Optional[pathlib.Path], Dict[str, Any]]:
     if (shuffle or lr_schedule) and not resident_data:
         raise ValueError("shuffle and lr_schedule need resident_data=True")
@@ -3679,12 +3814,20 @@ def train_model_regression_from_shards(
         def validation_iterator_fn():
             return resident_valid_fn() if resident_valid_fn else None
     else:
+        loader = _resolve_shard_loader(shard_loader, shard_files, device)
+        if verbose:
+            print(f"[shards] loader={loader}")
+        if loader == 'staged':
+            batches = lambda files: staged_shard_batches(files, bs, device)
+        else:
+            batches = lambda files: shard_batch_iterator(files, bs)
+
         def train_iterator_fn():
-            return shard_batch_iterator(train_files, bs)
+            return batches(train_files)
 
         def validation_iterator_fn():
             if valid_files:
-                return shard_batch_iterator(valid_files, bs)
+                return batches(valid_files)
             return None
 
     # Get feature columns from schema
@@ -3739,6 +3882,7 @@ def train_model_from_shards(
     shards: Optional[List[Dict[str, Any]]] = None,
     shuffle: bool = False,
     lr_schedule: Optional[str] = None,
+    shard_loader: Optional[str] = None,
 ):
     """
     Train model from shards using schema parameters.
@@ -3766,6 +3910,9 @@ def train_model_from_shards(
       file order, which groups rows by session. Needs resident_data.
     - lr_schedule: None (constant lr) or 'onecycle' (warm up to lr, then
       anneal). Needs resident_data.
+    - shard_loader: 'prefetch' or 'staged' (see SHARD_LOADERS); None reads
+      MLBRIDGE_SHARD_LOADER (default 'prefetch'). Only for shard files read
+      in order (not resident_data). Same batches and weights either way.
     """
     model_type = schema.get('model_type') or ('classification' if 'class_to_idx' in schema else 'regression')
     if model_type == 'regression':
@@ -3786,6 +3933,7 @@ def train_model_from_shards(
             shards=shards,
             shuffle=shuffle,
             lr_schedule=lr_schedule,
+            shard_loader=shard_loader,
         )
     else:
         return train_model_classification_from_shards(
@@ -3806,6 +3954,7 @@ def train_model_from_shards(
             shards=shards,
             shuffle=shuffle,
             lr_schedule=lr_schedule,
+            shard_loader=shard_loader,
         )
 
 
@@ -4034,6 +4183,7 @@ def train_model_classification_from_shards(
     shards: Optional[List[Dict[str, Any]]] = None,
     shuffle: bool = False,
     lr_schedule: Optional[str] = None,
+    shard_loader: Optional[str] = None,
 ) -> Tuple[Any, Optional[pathlib.Path], Dict[str, Any]]:
     """
     Train a classifier from shard files created by create_torch_shards.
@@ -4047,6 +4197,7 @@ def train_model_classification_from_shards(
         shards: In-memory shards from build_torch_shards, used instead of files.
         shuffle: New random row order every epoch (needs resident_data).
         lr_schedule: None or 'onecycle' (needs resident_data); see make_lr_scheduler.
+        shard_loader: 'prefetch' or 'staged'; see train_model_from_shards.
     """
     if (shuffle or lr_schedule) and not resident_data:
         raise ValueError("shuffle and lr_schedule need resident_data=True")
@@ -4115,6 +4266,15 @@ def train_model_classification_from_shards(
                     xb_full = xb
                 yield xb_full, yb
 
+    def _iter_staged(files: List[pathlib.Path]):
+        # Same (xb_full, yb) as _iter, built on the device from staged batches.
+        for xb, xk, yb in staged_shard_batches(files, bs, device):
+            if yb.dtype != torch.long:
+                yb = yb.to(torch.long)
+            if xk is not None and xk.numel() > 0:
+                xb = torch.cat([xb, xk.float()], dim=1)
+            yield xb, yb
+
     def _resident_iter_fn(files: List[pathlib.Path]):
         device_t = torch.device(device if device != 'cpu' and torch.cuda.is_available() else 'cpu')
         shards = []
@@ -4144,8 +4304,12 @@ def train_model_classification_from_shards(
         steps_per_epoch = math.ceil(train_rows / bs) if train_rows else None
         val_iterator_fn = _resident_iter_fn(valid_files) if valid_files else None
     else:
-        train_iterator_fn = lambda: _iter(train_files)
-        val_iterator_fn = (lambda: _iter(valid_files)) if valid_files else None
+        loader = _resolve_shard_loader(shard_loader, shard_files, device)
+        if verbose:
+            print(f"[shards] loader={loader}")
+        batches = _iter_staged if loader == 'staged' else _iter
+        train_iterator_fn = lambda: batches(train_files)
+        val_iterator_fn = (lambda: batches(valid_files)) if valid_files else None
 
     stats = train_classification_from_iterator(
         train_iterator_fn=train_iterator_fn,

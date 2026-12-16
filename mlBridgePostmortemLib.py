@@ -892,6 +892,9 @@ class PostmortemBase(ABC):
                 pdf_assets.append(f"### {report_your_match_info}")
             if report_notice:
                 pdf_assets.append(f"#### {report_notice}")
+
+            # Replay robot section (apps that have one override render_replay_robots).
+            self.render_replay_robots(pdf_assets)
             
             # Generate report sections from favorites
             try:
@@ -1054,6 +1057,10 @@ class PostmortemBase(ABC):
         """
         raise NotImplementedError("create_sidebar must be implemented by subclasses")
     
+    def render_replay_robots(self, pdf_assets: list) -> None:
+        """Report section for replay (shadow) robots on this session; none by default (mlBridgeShadowLib)."""
+        return None
+
     def write_report(self):
         """Generate postmortem report. Can be overridden for custom reports."""
         self.write_standard_report()

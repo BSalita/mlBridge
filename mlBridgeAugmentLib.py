@@ -4716,13 +4716,22 @@ def _elo_pair_kernel(
             delta_after[i] = r_ns_after[i] - r_ew_after[i]
 
 
+def _elo_player_k(boards, k_base, boost, provisional_boost_until, k_decay_n0, k_floor):
+    """A player's K before the per-board scales. k_decay_n0 <= 0: k_base, x boost while boards <
+    provisional_boost_until (the step). k_decay_n0 > 0: max(k_floor, k_base x boost / sqrt(1 + boards / k_decay_n0)),
+    a K that starts at k_base x boost and falls with boards played (elo-parity-study, 2026-12-17)."""
+    if k_decay_n0 > 0.0:
+        return max(k_floor, k_base * boost / np.sqrt(1.0 + boards / k_decay_n0))
+    return k_base * (boost if boards < provisional_boost_until else 1.0)
+
+
 def _elo_player_kernel(
     proc_order, sess_starts, sess_ends, sess_codes, use_seen, n_codes,
     board, idx_n, idx_s, idx_e, idx_w, pct, skip_nan, scale, emp,
     n_ns, n_ew, null_ns, null_ew, max_len,
     initial_rating, k_base, provisional_boost_until, elo_scale, score_amplifier,
     min_rating, max_rating, gsd_ns, gsd_ew, anchors,
-    boost, merged, start_ns, start_ew,
+    boost, merged, start_ns, start_ew, k_decay_n0, k_floor,
     r_n_before, r_s_before, r_e_before, r_w_before, e_ns_out, e_ew_out,
     r_n_after, r_s_after, r_e_after, r_w_after,
     n_n_out, n_s_out, n_e_out, n_w_out,
@@ -4807,10 +4816,10 @@ def _elo_player_kernel(
                 e_ew = 1.0 / (1.0 + 10.0 ** (-(ew_self - field_avg_ew) / elo_scale))
                 sc = np.float64(scale[i])
                 em = np.float64(emp[i])
-                k_n = k_base * (boost if bp_ns[pn] < provisional_boost_until else 1.0) * sc * st_ns * fs_ns * em
-                k_s = k_base * (boost if bp_ns[ps] < provisional_boost_until else 1.0) * sc * st_ns * fs_ns * em
-                k_e = k_base * (boost if bp_ew[pe] < provisional_boost_until else 1.0) * sc * st_ew * fs_ew * em
-                k_w = k_base * (boost if bp_ew[pw] < provisional_boost_until else 1.0) * sc * st_ew * fs_ew * em
+                k_n = _elo_player_k(bp_ns[pn], k_base, boost, provisional_boost_until, k_decay_n0, k_floor) * sc * st_ns * fs_ns * em
+                k_s = _elo_player_k(bp_ns[ps], k_base, boost, provisional_boost_until, k_decay_n0, k_floor) * sc * st_ns * fs_ns * em
+                k_e = _elo_player_k(bp_ew[pe], k_base, boost, provisional_boost_until, k_decay_n0, k_floor) * sc * st_ew * fs_ew * em
+                k_w = _elo_player_k(bp_ew[pw], k_base, boost, provisional_boost_until, k_decay_n0, k_floor) * sc * st_ew * fs_ew * em
 
                 r_n_before[i] = ratings_ns[pn]
                 r_s_before[i] = ratings_ns[ps]
@@ -4867,6 +4876,7 @@ _ELO_JIT_NAMES = (
     "_elo_mark",
     "_elo_commit",
     "_elo_pair_kernel",
+    "_elo_player_k",
     "_elo_player_kernel",
 )
 _ELO_JIT_DONE = False
@@ -5309,6 +5319,8 @@ def compute_player_matchpoint_elo_ratings(
     boost: float = 1.5,                # K multiplier for the first provisional_boost_until boards
     merged: bool = False,              # one rating per player for both directions
     start_rating_cols: tuple[str, str, str, str] | None = None,  # per-seat starting ratings
+    k_decay_n0: float = 0.0,           # > 0: K falls with boards played (see _elo_player_k)
+    k_floor: float = 0.0,              # the falling K's floor
 ) -> pl.DataFrame:
     """Compute field-relative Elo-style player ratings for duplicate boards.
 
@@ -5371,6 +5383,8 @@ def compute_player_matchpoint_elo_ratings(
         boost=boost,
         merged=merged,
         start_rating_cols=start_rating_cols,
+        k_decay_n0=k_decay_n0,
+        k_floor=k_floor,
     )
     return _elo_attach(df_sorted, out_df, replace_existing)
 
@@ -5392,6 +5406,8 @@ def _player_elo_frame(
     boost: float = 1.5,
     merged: bool = False,
     start_rating_cols: tuple[str, str, str, str] | None = None,
+    k_decay_n0: float = 0.0,
+    k_floor: float = 0.0,
 ) -> pl.DataFrame:
     """Output columns of compute_player_matchpoint_elo_ratings (not attached).
 
@@ -5512,7 +5528,7 @@ def _player_elo_frame(
         float(initial_rating), float(k_base), int(provisional_boost_until), float(elo_scale),
         float(score_amplifier), float(min_rating), float(max_rating),
         float(global_stdev_ns), float(global_stdev_ew), _elo_anchors(),
-        float(boost), bool(merged), start_ns, start_ew,
+        float(boost), bool(merged), start_ns, start_ew, float(k_decay_n0), float(k_floor),
         R_N_Before, R_S_Before, R_E_Before, R_W_Before, E_NS, E_EW,
         R_N_after, R_S_after, R_E_after, R_W_after,
         N_N, N_S, N_E, N_W,

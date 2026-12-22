@@ -8,6 +8,7 @@ from mlBridge import mlBridgeScoreSourceReport as loader
 GOOD = """
 def columns_to_read(available, mine): return ["seen", mine]
 def render_score_source_section(st, frame, side, mine, language, unit, pdf_assets): return (side, language, unit)
+def session_payload(frame, side, mine, language, board): return (frame, side, mine, language, board)
 """
 
 
@@ -24,6 +25,7 @@ def folder(tmp_path, monkeypatch):
 def test_not_installed_does_nothing(folder):
     assert loader.columns_to_read(["Board", "Boards_I_Played"], "Boards_I_Played") == ["Boards_I_Played"]
     assert loader.render_score_source_section(None, None, "NS") is False
+    assert loader.session_payload(None, "NS")["why"] == "not_installed"
 
 
 def test_installed_is_used(folder):
@@ -31,6 +33,14 @@ def test_installed_is_used(folder):
     (folder / "report.py").write_text(GOOD)
     assert loader.columns_to_read([], "Mine") == ["seen", "Mine"]
     assert loader.render_score_source_section(None, None, "EW", language="fr") == ("EW", "fr", "mp")
+
+    class Frame:
+        columns = ["Board"]
+
+        def select(self, names):
+            return names
+
+    assert loader.session_payload(Frame(), "EW", "Mine", "fr", 7) == (["seen", "Mine"], "EW", "Mine", "fr", 7)
 
 
 def test_broken_is_left_out(folder, capsys):

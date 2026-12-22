@@ -1,6 +1,6 @@
 """Loads the report section "Where did the score come from?", installed beside the apps in MortyBridgeMCP/score_source.
 
-Without that folder both functions do nothing, and the apps run as before.
+Without that folder the functions do nothing, and the apps run as before.
 """
 from __future__ import annotations
 
@@ -58,3 +58,12 @@ def render_score_source_section(st: Any, frame: Any, side: str | None, mine: str
     """Show the section; False when there is nothing to show or the section is not installed."""
     found = library()
     return found.render_score_source_section(st, frame, side, mine, language, unit, pdf_assets) if found else False
+
+
+def session_payload(frame: Any, side: str, mine: str = "Boards_We_Played", language: str = "en",
+                    board: int | None = None) -> dict[str, Any]:
+    """The section as plain data, for the postmortem APIs."""
+    found = library()
+    if found is None:
+        return {"why": "not_installed", "message": "The score section is not installed on this server.", "boards": []}
+    return found.session_payload(frame.select(found.columns_to_read(frame.columns, mine)), side, mine, language, board=board)

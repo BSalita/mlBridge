@@ -893,6 +893,9 @@ class PostmortemBase(ABC):
             if report_notice:
                 pdf_assets.append(f"#### {report_notice}")
 
+            # Contract, luck, lead or play (apps that have the figures override render_score_source).
+            self.render_score_source(pdf_assets)
+
             # Replay robot section (apps that have one override render_replay_robots).
             self.render_replay_robots(pdf_assets)
             
@@ -1057,6 +1060,10 @@ class PostmortemBase(ABC):
         """
         raise NotImplementedError("create_sidebar must be implemented by subclasses")
     
+    def render_score_source(self, pdf_assets: list) -> None:
+        """Report section saying where the pair's score came from; none by default (mlBridgeScoreSourceReport)."""
+        return None
+
     def render_replay_robots(self, pdf_assets: list) -> None:
         """Report section for replay (shadow) robots on this session; none by default (mlBridgeShadowLib)."""
         return None

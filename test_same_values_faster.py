@@ -27,7 +27,8 @@ class ExpectedValueTests(unittest.TestCase):
                         probs[f"Probs_{pair}_{declarer}_{strain}_{i}"] = pl.Series(counts[:, i], dtype=pl.Float32)
         frame = pl.DataFrame(probs).with_columns(pl.exclude("x").shift(3))  # three rows of nulls
         _, _, scores = augment_lib.precompute_contract_score_tables()
-        out = augment_lib.add_single_dummy_expected_values(frame, scores)
+        out = augment_lib.add_single_dummy_expected_values(frame, scores, keep_products=False)
+        kept = augment_lib.add_single_dummy_expected_values(frame, scores)
         by_vul = augment_lib.expand_scores_by_vulnerability(scores)
         self.assertEqual(out.columns[: frame.width], frame.columns)
         self.assertEqual(len(out.columns) - frame.width, 280)
@@ -39,6 +40,12 @@ class ExpectedValueTests(unittest.TestCase):
             expected = terms.select(pl.sum_horizontal(pl.col("^t.*$"))).to_series()
             self.assertEqual(out.schema[name], pl.Float32)
             self.assertEqual(out[name].to_list(), expected.to_list())
+        # By default the products stay: the FFBridge archive refuses a frame without them.
+        self.assertEqual(len(kept.columns) - frame.width, 280 + 3920)
+        self.assertEqual(kept.columns[-280:], out.columns[-280:])
+        self.assertTrue(kept.select(out.columns).equals(out))
+        name = f"EV_NS_N_S_4_NV_10_{by_vul['Score_4S_NV'][10]}"
+        self.assertTrue(kept[name].equals((frame["Probs_NS_N_S_10"] * by_vul["Score_4S_NV"][10]).alias(name), null_equal=True))
 
 
 class ContractResultTests(unittest.TestCase):

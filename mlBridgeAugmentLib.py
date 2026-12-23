@@ -2127,7 +2127,7 @@ def hand_trick_expectations_for_boards(df: pl.DataFrame, produce: int = 10, seed
 #     return row_data
 
 
-def add_single_dummy_expected_values(df: pl.DataFrame, scores_df: pl.DataFrame) -> pl.DataFrame:
+def add_single_dummy_expected_values(df: pl.DataFrame, scores_df: pl.DataFrame, keep_products: bool = True) -> pl.DataFrame:
     """Compute expected values for all contract combinations using single dummy probabilities.
 
     Purpose:
@@ -2138,6 +2138,10 @@ def add_single_dummy_expected_values(df: pl.DataFrame, scores_df: pl.DataFrame) 
     Parameters:
     - df: DataFrame containing hand records with probability data
     - scores_df: DataFrame with scoring information for all contract combinations
+    - keep_products: also add the 3,920 products probability x score that each expected value
+      sums. The FFBridge postmortem archive has them in its fixed layout and refuses a frame
+      without them, so they are left out only on request (ACBL step 3a, where they were most
+      of the size of the files).
 
     Returns:
     - pl.DataFrame: Input DataFrame with added expected value columns
@@ -2149,6 +2153,7 @@ def add_single_dummy_expected_values(df: pl.DataFrame, scores_df: pl.DataFrame) 
 
     Output columns:
     - 'EV_{pair}_{declarer}_{strain}_{level}_{vul}': Expected value for each contract combination
+    - 'EV_{pair}_{declarer}_{strain}_{level}_{vul}_{tricks}_{score}': the products (keep_products only)
     - Where pair ∈ {NS,EW}, declarer ∈ pair, strain ∈ {S,H,D,C,N}, level ∈ {1-7}, vul ∈ {NV,V}
     """
 
@@ -2161,18 +2166,23 @@ def add_single_dummy_expected_values(df: pl.DataFrame, scores_df: pl.DataFrame) 
     # todo: look for other places where this is called. duplicated code?
     scores_df_vuls = expand_scores_by_vulnerability(scores_df)
 
-    # Each value is the sum of probability x score over the 14 trick counts. The products
-    # are not kept: they were 3,920 columns and most of the size of the augmented files.
-    df = df.with_columns([
-        pl.sum_horizontal([
-            pl.col(f'Probs_{pair_direction}_{declarer_direction}_{strain}_{taken}').mul(score)
-            for taken, score in enumerate(scores_df_vuls[f'Score_{level}{strain}_{vul}'])
-        ]).alias(f'EV_{pair_direction}_{declarer_direction}_{strain}_{level}_{vul}')
+    # Each value is the sum of probability x score over the 14 trick counts.
+    contracts = [
+        (f'{pair_direction}_{declarer_direction}_{strain}', f'{level}_{vul}', list(enumerate(scores_df_vuls[f'Score_{level}{strain}_{vul}'])))
         for pair_direction in ['NS', 'EW']
         for declarer_direction in pair_direction
         for strain in 'SHDCN'
         for level in range(1, 8)
         for vul in ['NV', 'V']
+    ]
+    if keep_products:
+        df = df.with_columns([
+            pl.col(f'Probs_{hand}_{taken}').mul(score).alias(f'EV_{hand}_{contract}_{taken}_{score}')
+            for hand, contract, scores in contracts for taken, score in scores
+        ])
+    df = df.with_columns([
+        pl.sum_horizontal([pl.col(f'Probs_{hand}_{taken}').mul(score) for taken, score in scores]).alias(f'EV_{hand}_{contract}')
+        for hand, contract, scores in contracts
     ])
 
     #logger.info("\nResults with expected value:")
@@ -5636,9 +5646,10 @@ class HandAugmenter:
 
 
 class DD_SD_Augmenter:
-    def __init__(self, df: pl.DataFrame, hrs_cache_df: pl.DataFrame, sd_productions: int = 40, max_dd_adds: Optional[int] = None, max_sd_adds: Optional[int] = None, output_progress: Optional[bool] = True, progress: Optional[Any] = None, lock_func: Optional[Callable[..., pl.DataFrame]] = None, cache_file_path: Optional[pathlib.Path] = None):
+    def __init__(self, df: pl.DataFrame, hrs_cache_df: pl.DataFrame, sd_productions: int = 40, max_dd_adds: Optional[int] = None, max_sd_adds: Optional[int] = None, output_progress: Optional[bool] = True, progress: Optional[Any] = None, lock_func: Optional[Callable[..., pl.DataFrame]] = None, cache_file_path: Optional[pathlib.Path] = None, keep_ev_products: bool = True):
         self.df = df
         self.hrs_cache_df = hrs_cache_df
+        self.keep_ev_products = keep_ev_products
         self.sd_productions = sd_productions
         self.max_dd_adds = max_dd_adds
         self.max_sd_adds = max_sd_adds
@@ -5762,7 +5773,7 @@ class DD_SD_Augmenter:
         self.df = self._time_operation(
             "calculate_sd_expected_values",
             add_single_dummy_expected_values,
-            self.df, scores_df
+            self.df, scores_df, self.keep_ev_products
         )
 
         best_contracts_df = self._time_operation("identify best contracts by EV", identify_best_contracts_by_ev, self.df)
@@ -6726,10 +6737,12 @@ class AllHandRecordAugmentations:
                  progress: Optional[Any] = None,
                  lock_func: Optional[Callable[..., pl.DataFrame]] = None,
                  cache_file_path: Optional[pathlib.Path] = None,
-                 suitc: Optional[Any] = None):
+                 suitc: Optional[Any] = None,
+                 keep_ev_products: bool = True):
         """Initialize the AllAugmentations class with a DataFrame and optional parameters.
 
         suitc: mlBridgeSuitCLib.SuitCCache; adds the SC_* single-suit columns when given.
+        keep_ev_products: see add_single_dummy_expected_values; False leaves 3,920 columns out.
         
         Args:
             df: The input DataFrame to augment
@@ -6752,6 +6765,7 @@ class AllHandRecordAugmentations:
         self.lock_func = lock_func
         self.cache_file_path = cache_file_path
         self.suitc = suitc
+        self.keep_ev_products = keep_ev_products
 
         # instance initialization
 
@@ -6824,6 +6838,7 @@ class AllHandRecordAugmentations:
             self.progress,
             self.lock_func,
             cache_file_path=self.cache_file_path,
+            keep_ev_products=self.keep_ev_products,
         )
         self.df, self.hrs_cache_df = dd_sd_augmenter.perform_dd_sd_augmentations()
 

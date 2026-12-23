@@ -413,7 +413,7 @@ def convert_endplay_df_to_mlBridge_df(df):
         df = df.with_columns(
             pl.when(pl.col('BidLvl').is_null())
             .then(None)
-            .otherwise(pl.col('denom').replace_strict(Strain_to_CDHSN_d,return_dtype=pl.String))
+            .otherwise(pl.col('denom').cast(pl.String).replace_strict(Strain_to_CDHSN_d,return_dtype=pl.String))
             .alias('BidSuit')
         )
         df = df.with_columns(
@@ -425,7 +425,7 @@ def convert_endplay_df_to_mlBridge_df(df):
         df = df.with_columns(
             pl.when(pl.col('BidLvl').is_null())
             .then(None)
-            .otherwise(pl.col('penalty').replace_strict(Dbl_to_X_d,return_dtype=pl.String))
+            .otherwise(pl.col('penalty').cast(pl.String).replace_strict(Dbl_to_X_d,return_dtype=pl.String))
             .alias('Dbl')
         )
         df = df.with_columns(

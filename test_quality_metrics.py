@@ -105,10 +105,8 @@ class QualityMetricTests(unittest.TestCase):
                 "Declarer_Pair_Direction": ["NS", "EW"],
                 "DD_Score_Pct_NS": [0.8, 0.2],
                 "DD_Score_Pct_EW": [0.2, 0.8],
-                "MP_Par_Declarer": [1.0, 1.0],
-                "MP_EV_Score_Declarer": [1.0, 1.0],
-                "MP_EV_Max_Declarer": [1.0, 1.0],
-                "MP_Top": [2.0, 2.0],
+                "Par_Pct_NS": [0.7, 0.3],
+                "Par_Pct_EW": [0.3, 0.7],
             }
         )
 
@@ -116,6 +114,10 @@ class QualityMetricTests(unittest.TestCase):
 
         self.assertAlmostEqual(result["MP_DD_Pct_Declarer"][0], 0.8)
         self.assertAlmostEqual(result["MP_DD_Pct_Declarer"][1], 0.8)
+        self.assertAlmostEqual(result["MP_Par_Pct_Declarer"][0], 0.7)
+        self.assertAlmostEqual(result["MP_Par_Pct_Declarer"][1], 0.7)
+        # No expected values in this frame: null, not an error.
+        self.assertEqual(result["MP_EV_Pct_Declarer"].null_count(), 2)
 
 
 if __name__ == "__main__":

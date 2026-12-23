@@ -3743,6 +3743,11 @@ def add_percentage_scores(df: pl.DataFrame) -> pl.DataFrame:
     ])
     return df
 
+def by_declaring_side(ns: pl.Expr, ew: pl.Expr, pair_col: str = 'Declarer_Pair_Direction') -> pl.Expr:
+    """The N-S value when N-S declared, the E-W value when E-W declared, null on a passed-out board."""
+    return pl.when(pl.col(pair_col).eq('NS')).then(ns).when(pl.col(pair_col).eq('EW')).then(ew).otherwise(None)
+
+
 def add_declarer_percentage(df: pl.DataFrame) -> pl.DataFrame:
     """Create Declarer_Pct column from Declarer_Pair_Direction, Pct_NS, and Pct_EW columns.
 
@@ -3761,16 +3766,13 @@ def add_declarer_percentage(df: pl.DataFrame) -> pl.DataFrame:
     - `Pct_EW`: East-West percentage score
 
     Output columns:
-    - `Declarer_Pct`: Percentage score of the declaring partnership (pl.Float32)
+    - `Declarer_Pct`: Percentage score of the declaring partnership, null on a passed-out board (pl.Float32)
 
     Returns:
     - DataFrame with added declarer percentage column
     """
     return df.with_columns(
-        pl.when(pl.col('Declarer_Pair_Direction').eq('NS'))
-        .then('Pct_NS')
-        .otherwise('Pct_EW')
-        .alias('Declarer_Pct')
+        by_declaring_side(pl.col('Pct_NS'), pl.col('Pct_EW')).alias('Declarer_Pct')
     )
 
 def add_max_suit_lengths(df: pl.DataFrame) -> pl.DataFrame:
@@ -6134,8 +6136,8 @@ def add_best_contract_ev(df: pl.DataFrame) -> pl.DataFrame:
         col_expr.alias('EV_Max_Col'),
     ])
     out = out.with_columns([
-        pl.when(pl.col('Declarer_Pair_Direction').eq('NS')).then(pl.col('EV_Max_NS')).otherwise(pl.col('EV_Max_EW')).alias('EV_Max_Declarer'),
-        pl.when(pl.col('Declarer_Pair_Direction').eq('NS')).then(pl.col('EV_Max_Col_NS')).otherwise(pl.col('EV_Max_Col_EW')).alias('EV_Max_Col_Declarer'),
+        by_declaring_side(pl.col('EV_Max_NS'), pl.col('EV_Max_EW')).alias('EV_Max_Declarer'),
+        by_declaring_side(pl.col('EV_Max_Col_NS'), pl.col('EV_Max_Col_EW')).alias('EV_Max_Col_Declarer'),
     ])
     return out
 
@@ -6471,6 +6473,59 @@ def _comparison_score_col(col: str) -> str:
     return 'Score_EW'
 
 
+def matchpoint_field_keys(df: pl.DataFrame) -> list[str]:
+    """Columns that identify the tables a result is matchpointed against: one board in one section."""
+    return ['session_id', 'section_id', 'Board'] if 'section_id' in df.columns else ['session_id', 'Board']
+
+
+def add_percentages_against_field(df: pl.DataFrame, columns: list[tuple[str, str, str, str]]) -> pl.DataFrame:
+    """Matchpoint a value against the scores made at every table of the same board and section.
+
+    columns: (value column, score column, matchpoint column to add, percentage column to add).
+
+    Every table counts, also when several tables made the same score. A lower score is one
+    matchpoint, an equal score half of one, and the percentage divides by the number of tables
+    with a score. The row's own table is one of them, so a value equal to the best of n different
+    scores gives (n - 0.5) / n, not 100%. Example: ten tables at 420 and one at -50, value 420:
+    (1 + 10 / 2) / 11 = 0.545.
+
+    The result is null when the value is null or the board has no score. Existing output columns
+    are replaced. Row order is unchanged.
+    """
+    keys = matchpoint_field_keys(df)
+    for value_col, score_col, mp_col, pct_col in columns:
+        # One line per different score with its number of tables: the join below stays small.
+        field = (
+            df.select(*keys, pl.col(score_col).alias('_score'))
+            .drop_nulls('_score')
+            .group_by(*keys, '_score')
+            .agg(pl.len().alias('_tables'))
+        )
+        value, score, tables = pl.col('_value'), pl.col('_score'), pl.col('_tables')
+        lookup = (
+            df.select(*keys, pl.col(value_col).alias('_value'))
+            .drop_nulls('_value')
+            .unique()
+            .join(field, on=keys, how='inner', nulls_equal=True)
+            .group_by(*keys, '_value')
+            .agg(
+                (tables.filter(score < value).sum() + 0.5 * tables.filter(score == value).sum()).alias('_mp'),
+                tables.sum().alias('_n'),
+            )
+            .select(
+                *keys,
+                pl.col('_value').alias(value_col),
+                pl.col('_mp').cast(pl.Float32).alias(mp_col),
+                (pl.col('_mp') / pl.col('_n')).cast(pl.Float32).alias(pct_col),
+            )
+        )
+        df = (
+            df.drop([c for c in (mp_col, pct_col) if c in df.columns])
+            .join(lookup, on=[*keys, value_col], how='left', nulls_equal=True, validate='m:1', maintain_order='left')
+        )
+    return df
+
+
 def compute_matchpoints_for_scores(df: pl.DataFrame, score_columns: list[str]) -> pl.DataFrame:
     """Compute matchpoints for a set of score columns in batches.
 
@@ -6497,11 +6552,10 @@ def compute_matchpoints_for_scores(df: pl.DataFrame, score_columns: list[str]) -
     """
     out = df
     
-    # Note: DD_Score, Par, and EV_Score pair-direction columns are intentionally NOT
-    # included here because they get more sophisticated computation in
-    # compute_dd_score_percentages(), compute_par_percentages(), and
-    # compute_ev_score_percentages() which use a proper lookup-based algorithm.
-    # Including them here would create duplicate columns with _right suffix.
+    # The sum over the rows of a board ranks a value against the field only when the value is
+    # the same on every row, as the per-contract columns are (they depend on the deal alone).
+    # Values that differ by row (DD, par and EV of the table's own contract or declarer) go
+    # through add_percentages_against_field() instead.
     all_columns = list(score_columns)  # Make a copy to avoid modifying the input
     
     # Filter to only include columns that exist in the DataFrame and don't already have MP columns
@@ -6514,6 +6568,7 @@ def compute_matchpoints_for_scores(df: pl.DataFrame, score_columns: list[str]) -
         return out  # Nothing to process
     
     # Process in batches
+    field_keys = [*matchpoint_field_keys(out), 'PBN']
     batch_size = 50
     for i in range(0, len(existing_columns), batch_size):
         batch = existing_columns[i:i+batch_size]
@@ -6524,7 +6579,7 @@ def compute_matchpoints_for_scores(df: pl.DataFrame, score_columns: list[str]) -
             batch_expressions.append(
                 pl.when(pl.col(col) > pl.col(comparison_col)).then(1.0)
                 .when(pl.col(col) == pl.col(comparison_col)).then(0.5)
-                .otherwise(pl.lit(0.0, dtype=pl.Float32)).sum().over(['session_id','PBN','Board']).alias(f'MP_{col}')
+                .otherwise(pl.lit(0.0, dtype=pl.Float32)).sum().over(field_keys).alias(f'MP_{col}')
             )
         
         out = out.with_columns(batch_expressions)
@@ -6532,460 +6587,65 @@ def compute_matchpoints_for_scores(df: pl.DataFrame, score_columns: list[str]) -
     return out
 
 
-def compute_matchpoints(df: pl.DataFrame, all_score_columns: list[str], batch_size: int = 50) -> pl.DataFrame:
-    """Compute matchpoints for score columns with batching plus declarer and max sets.
-
-    Purpose:
-    - Calculate comprehensive matchpoint scores for all theoretical score combinations
-    - Process large numbers of score columns efficiently using batching
-    - Generate both partnership-based and declarer-specific matchpoint rankings
-    - Support advanced scoring analysis and contract evaluation
-
-    Parameters:
-    - df: input DataFrame containing score columns and grouping keys `session_id`, `PBN`, `Board`
-    - all_score_columns: core score columns to process (e.g., DD and EV by level/strain/dir)
-    - batch_size: number of columns per batch for computation
-
-    Input columns:
-    - All score columns specified in all_score_columns parameter
-    - `Score_NS`, `Score_EW`: Actual partnership scores
-    - `Score_Declarer`: Actual declarer score
-    - `session_id`, `PBN`, `Board`: Grouping keys for matchpoint context
-
-    Output columns:
-    - `MP_{col}`: Matchpoint scores for core columns (pl.Float32)
-    - `MP_{col}_Declarer`: Declarer-specific matchpoint scores (pl.Float32)
-    - `MP_{col}_Max_{NS|EW}`: Maximum matchpoint scores by partnership (pl.Float32)
-
-    Returns:
-    - DataFrame with comprehensive matchpoint scoring for all specified columns
-
-    Behavior:
-    - Processes core columns in batches against Score_NS/EW using suffix/seat heuristic
-    - Then computes for declarer columns against Score_Declarer
-    - Then computes for max columns against Score_NS/EW.
-
-    Output columns:
-    - For each input column c: `MP_{c}`; plus `MP_` for declarer and max sets.
-    """
-    out = df
-    all_columns = all_score_columns + ['DD_Score_NS', 'DD_Score_EW', 'Par_NS', 'Par_EW']
-    for i in range(0, len(all_columns), batch_size):
-        batch = all_columns[i:i + batch_size]
-        out = compute_matchpoints_for_scores(out, batch)
-
-    declarer_columns = ['DD_Score_Declarer', 'Par_Declarer', 'EV_Score_Declarer', 'EV_Max_Declarer']
-    out = compute_matchpoints_for_scores(out, declarer_columns)
-
-    max_columns = ['EV_Max_NS', 'EV_Max_EW']
-    out = compute_matchpoints_for_scores(out, max_columns)
-
-    return out
-
 def compute_dd_score_percentages(df: pl.DataFrame) -> pl.DataFrame:
-    """Compute DD_Score_Pct_{NS|EW} using pure Polars operations (no map_elements).
-
-    Purpose:
-    - Calculate percentile rankings for double-dummy scores across all boards
-    - Generate frequency-based percentages for theoretical score performance
-    - Create board-specific score distribution analysis using unique session/section/board results
-    - Support comparative analysis of double-dummy vs actual performance
-
-    Parameters:
-    - df: DataFrame containing actual and double-dummy score information
-
-    Input columns:
-    - `Score_NS`, `Score_EW`: Actual partnership scores achieved
-    - `DD_Score_NS`, `DD_Score_EW`: Double-dummy theoretical scores
-    - `Board`: Board identifier for grouping
-    - `session_id`: Session identifier (required for unique result identification)
-    - `section_id`: Section identifier (optional, improves uniqueness when available)
-    - `MP_Top`: Maximum matchpoints for percentage calculation
-
-    Output columns:
-    - `MP_DD_Score_{NS|EW}`: Matchpoint scores for double-dummy results (pl.Float32)
-    - `DD_Score_Pct_{NS|EW}`: Percentage rankings for double-dummy scores (pl.Float32)
-
-    Returns:
-    - DataFrame with added double-dummy score percentages and matchpoints
-    
-    Note:
-    - Uses session_id + section_id + Board to identify unique results (each pair plays each board once per session)
-    - Pure Polars implementation for maximum performance
-    """
-    import warnings
-    warnings.filterwarnings("ignore")
-    
-    # Get unique columns for deduplication
-    unique_cols = ['session_id', 'Board']
-    if 'section_id' in df.columns:
-        unique_cols.insert(1, 'section_id')
-    
-    # Process NS and EW separately
-    for pair in ['NS', 'EW']:
-        score_col = f'Score_{pair}'
-        dd_score_col = f'DD_Score_{pair}'
-        mp_col = f'MP_{dd_score_col}'
-        pct_col = f'DD_Score_Pct_{pair}'
-        
-        # Get all actual scores per board for matchpoint calculation
-        # Keep ALL scores including duplicates - each represents a result that can be beaten/tied
-        # Group by session/section/board to keep different games separate
-        score_unique_cols = unique_cols + [score_col]
-        all_scores_per_board = (
-            df.select(score_unique_cols)
-            .unique()  # Only remove true duplicates (same session/section/board/score)
-            .group_by(unique_cols)  # Group by session/section/board, not just board
-            .agg([
-                pl.col(score_col).alias('board_scores')
-            ])
-        )
-        
-        # Calculate matchpoints using a different approach - explode lists and aggregate
-        # First, create a lookup table with matchpoints for each unique DD score per session/section/board
-        dd_unique_scores = df.select(unique_cols + [dd_score_col]).unique()
-        
-        # Join with board scores and calculate matchpoints
-        matchpoint_lookup = (
-            dd_unique_scores
-            .join(all_scores_per_board, on=unique_cols, how='left')
-            .explode('board_scores')
-            .group_by(unique_cols + [dd_score_col])
-            .agg([
-                # Count beats and ties
-                (pl.col('board_scores') < pl.col(dd_score_col)).sum().cast(pl.Float32).alias('beats'),
-                (pl.col('board_scores') == pl.col(dd_score_col)).sum().cast(pl.Float32).alias('ties'),
-                pl.col('board_scores').count().alias('total_comparisons')
-            ])
-            .with_columns([
-                # Calculate matchpoints and percentages
-                (pl.col('beats') + pl.col('ties') * 0.5).alias(mp_col),
-                ((pl.col('beats') + pl.col('ties') * 0.5) / 
-                 pl.when(pl.col('total_comparisons') >= 1)
-                 .then(pl.col('total_comparisons'))
-                 .otherwise(pl.lit(1))).alias(pct_col)
-            ])
-            .select(unique_cols + [dd_score_col, mp_col, pct_col])
-        )
-        
-        # Join the calculated values back to the main dataframe
-        df = df.join(matchpoint_lookup, on=unique_cols + [dd_score_col], how='left')
-        
-        # Cast to Float32 for consistency
-        df = df.with_columns([
-            pl.col(mp_col).cast(pl.Float32),
-            pl.col(pct_col).cast(pl.Float32)
-        ])
-    
-    return df
+    """Add MP_DD_Score_{NS|EW} and DD_Score_Pct_{NS|EW}: what the table's own contract would score
+    with double-dummy tricks, against the field (see add_percentages_against_field)."""
+    return add_percentages_against_field(df, [
+        (f'DD_Score_{pair}', f'Score_{pair}', f'MP_DD_Score_{pair}', f'DD_Score_Pct_{pair}') for pair in ('NS', 'EW')
+    ])
 
 
 def compute_ev_score_percentages(df: pl.DataFrame) -> pl.DataFrame:
-    """Compute EV_Score_Pct_{NS|EW} using pure Polars operations (no map_elements).
-
-    Purpose:
-    - Calculate percentile rankings for contract-strain EV scores across all boards
-    - Mirror ``compute_dd_score_percentages`` / ``compute_par_percentages`` so
-      postmortem summaries can use ``EV_Score_Pct_{Pair_Direction}`` instead of
-      declarer-centric ``MP_EV_Pct_Declarer`` (which skews EW pairs toward NS pcts).
-
-    Input columns:
-    - `Score_NS`, `Score_EW`: Actual partnership scores achieved
-    - `EV_Score_NS`, `EV_Score_EW`: Expected-value scores in the actual contract
-    - `session_id`, `section_id` (optional), `Board`
-
-    Output columns:
-    - `MP_EV_Score_{NS|EW}`: Matchpoint scores for EV contract results (pl.Float32)
-    - `EV_Score_Pct_{NS|EW}`: Percentage rankings for EV contract scores (pl.Float32)
-    """
-    import warnings
-    warnings.filterwarnings("ignore")
-
-    unique_cols = ['session_id', 'Board']
-    if 'section_id' in df.columns:
-        unique_cols.insert(1, 'section_id')
-
-    for pair in ['NS', 'EW']:
-        score_col = f'Score_{pair}'
-        ev_score_col = f'EV_Score_{pair}'
-        mp_col = f'MP_{ev_score_col}'
-        pct_col = f'EV_Score_Pct_{pair}'
-
-        score_unique_cols = unique_cols + [score_col]
-        all_scores_per_board = (
-            df.select(score_unique_cols)
-            .unique()
-            .group_by(unique_cols)
-            .agg([
-                pl.col(score_col).alias('board_scores')
-            ])
-        )
-
-        ev_unique_scores = df.select(unique_cols + [ev_score_col]).unique()
-
-        matchpoint_lookup = (
-            ev_unique_scores
-            .join(all_scores_per_board, on=unique_cols, how='left')
-            .explode('board_scores')
-            .group_by(unique_cols + [ev_score_col])
-            .agg([
-                (pl.col('board_scores') < pl.col(ev_score_col)).sum().cast(pl.Float32).alias('beats'),
-                (pl.col('board_scores') == pl.col(ev_score_col)).sum().cast(pl.Float32).alias('ties'),
-                pl.col('board_scores').count().alias('total_comparisons')
-            ])
-            .with_columns([
-                (pl.col('beats') + pl.col('ties') * 0.5).alias(mp_col),
-                ((pl.col('beats') + pl.col('ties') * 0.5) /
-                 pl.when(pl.col('total_comparisons') >= 1)
-                 .then(pl.col('total_comparisons'))
-                 .otherwise(pl.lit(1))).alias(pct_col)
-            ])
-            .select(unique_cols + [ev_score_col, mp_col, pct_col])
-        )
-
-        df = df.join(matchpoint_lookup, on=unique_cols + [ev_score_col], how='left')
-
-        df = df.with_columns([
-            pl.col(mp_col).cast(pl.Float32),
-            pl.col(pct_col).cast(pl.Float32)
-        ])
-
-    return df
+    """Add MP_EV_Score_{NS|EW} and EV_Score_Pct_{NS|EW}: the expected score of the table's own
+    contract against the field (see add_percentages_against_field)."""
+    return add_percentages_against_field(df, [
+        (f'EV_Score_{pair}', f'Score_{pair}', f'MP_EV_Score_{pair}', f'EV_Score_Pct_{pair}') for pair in ('NS', 'EW')
+    ])
 
 
 def compute_ev_max_percentages(df: pl.DataFrame) -> pl.DataFrame:
-    """Compute EV_Pct_Max_{NS|EW} by ranking EV_Max scores against board Score distributions.
-
-    Uses the same lookup approach as compute_dd_score_percentages / compute_par_percentages
-    rather than dividing summed per-contract MPs by MP_Top.
-    """
-    import warnings
-    warnings.filterwarnings("ignore")
-
-    unique_cols = ['session_id', 'Board']
-    if 'section_id' in df.columns:
-        unique_cols.insert(1, 'section_id')
-
-    for pair in ['NS', 'EW']:
-        score_col = f'Score_{pair}'
-        ev_max_col = f'EV_Max_{pair}'
-        mp_col = f'MP_{ev_max_col}'
-        pct_col = f'EV_Pct_Max_{pair}'
-
-        if ev_max_col not in df.columns:
-            continue
-
-        score_unique_cols = unique_cols + [score_col]
-        all_scores_per_board = (
-            df.select(score_unique_cols)
-            .unique()
-            .group_by(unique_cols)
-            .agg([pl.col(score_col).alias('board_scores')])
-        )
-
-        ev_unique_scores = df.select(unique_cols + [ev_max_col]).unique()
-
-        matchpoint_lookup = (
-            ev_unique_scores
-            .join(all_scores_per_board, on=unique_cols, how='left')
-            .explode('board_scores')
-            .group_by(unique_cols + [ev_max_col])
-            .agg([
-                (pl.col('board_scores') < pl.col(ev_max_col)).sum().cast(pl.Float32).alias('beats'),
-                (pl.col('board_scores') == pl.col(ev_max_col)).sum().cast(pl.Float32).alias('ties'),
-                pl.col('board_scores').count().alias('total_comparisons'),
-            ])
-            .with_columns([
-                (pl.col('beats') + pl.col('ties') * 0.5).alias(mp_col),
-                ((pl.col('beats') + pl.col('ties') * 0.5) /
-                 pl.when(pl.col('total_comparisons') >= 1)
-                 .then(pl.col('total_comparisons'))
-                 .otherwise(pl.lit(1))).alias(pct_col),
-            ])
-            .select(unique_cols + [ev_max_col, mp_col, pct_col])
-        )
-
-        drop_cols = [c for c in (mp_col, pct_col) if c in df.columns]
-        if drop_cols:
-            df = df.drop(drop_cols)
-
-        df = df.join(matchpoint_lookup, on=unique_cols + [ev_max_col], how='left')
-        df = df.with_columns([
-            pl.col(mp_col).cast(pl.Float32),
-            pl.col(pct_col).cast(pl.Float32),
-        ])
-
-    return df
+    """Add MP_EV_Max_{NS|EW} and EV_Pct_Max_{NS|EW}: the best expected score of any contract
+    against the field (see add_percentages_against_field)."""
+    return add_percentages_against_field(df, [
+        (f'EV_Max_{pair}', f'Score_{pair}', f'MP_EV_Max_{pair}', f'EV_Pct_Max_{pair}')
+        for pair in ('NS', 'EW') if f'EV_Max_{pair}' in df.columns
+    ])
 
 
 def compute_par_percentages(df: pl.DataFrame) -> pl.DataFrame:
-    """Compute Par-based percentages per side using pure Polars operations.
-
-    Purpose:
-    - Calculate percentile rankings for par score performance by board
-    - Generate matchpoint scores for theoretical par results using unique session/section/board results
-    - Create comparative metrics between actual and par performance
-    - Support analysis of optimal vs achieved results
-
-    Parameters:
-    - df: DataFrame containing par score and actual score information
-
-    Input columns:
-    - `Par_NS`, `Par_EW`: Theoretical par scores for each partnership
-    - `Score_NS`, `Score_EW`: Actual scores achieved by each partnership
-    - `session_id`: Session identifier (required for unique result identification)
-    - `section_id`: Section identifier (optional, improves uniqueness when available)
-    - `MP_Top`: Maximum matchpoints for percentage calculation
-    - `Board`: Board identifier for grouping
-
-    Output columns:
-    - `MP_Par_NS`, `MP_Par_EW`: Matchpoint scores for par results (pl.Float32)
-    - `Par_Pct_NS`, `Par_Pct_EW`: Percentage rankings for par scores (pl.Float32)
-
-    Returns:
-    - DataFrame with added par-based percentage and matchpoint columns
-    
-    Note:
-    - Uses session_id + section_id + Board to identify unique results (each pair plays each board once per session)
-    - Pure Polars implementation for maximum performance
-    """
-    # Check if required Par columns exist
+    """Add MP_Par_{NS|EW} and Par_Pct_{NS|EW}: par against the field (see add_percentages_against_field)."""
     required_cols = ['Par_NS', 'Par_EW', 'Score_NS', 'Score_EW', 'session_id', 'Board', 'MP_Top']
     missing_cols = [col for col in required_cols if col not in df.columns]
     if missing_cols:
         raise ValueError(f"Missing required columns for par percentage calculation: {missing_cols}")
-    
-    # Define unique result identifier columns (same for both NS and EW)
-    unique_cols = ['session_id', 'Board']
-    if 'section_id' in df.columns:
-        unique_cols.insert(1, 'section_id')
-    
-    # Build a list of all matchpoint lookup tables first
-    all_lookups = []
-    
-    for pair in ['NS', 'EW']:
-        score_col = f'Score_{pair}'
-        par_col = f'Par_{pair}'
-        mp_col = f'MP_{par_col}'
-        
-        # Get all actual scores per board for matchpoint calculation  
-        # Keep ALL scores including duplicates - each represents a result that can be beaten/tied
-        # Group by session/section/board to keep different games separate
-        score_unique_cols = unique_cols + [score_col]
-        all_scores_per_board = (
-            df.select(score_unique_cols)
-            .unique()  # Only remove true duplicates (same session/section/board/score)
-            .group_by(unique_cols)  # Group by session/section/board, not just board
-            .agg([
-                pl.col(score_col).alias('board_scores')
-            ])
-        )
-        
-        # Calculate matchpoints using a similar approach to DD scores
-        # First, create a lookup table with matchpoints for each unique Par score per session/section/board
-        par_unique_scores = df.select(unique_cols + [par_col]).unique()
-        
-        # Join with board scores and calculate matchpoints
-        matchpoint_lookup = (
-            par_unique_scores
-            .join(all_scores_per_board, on=unique_cols, how='left')
-            .explode('board_scores')
-            .group_by(unique_cols + [par_col])
-            .agg([
-                # Count beats and ties
-                (pl.col('board_scores') < pl.col(par_col)).sum().cast(pl.Float32).alias('beats'),
-                (pl.col('board_scores') == pl.col(par_col)).sum().cast(pl.Float32).alias('ties'),
-                pl.col('board_scores').count().alias('total_comparisons')
-            ])
-            .with_columns([
-                # Calculate matchpoints and percentage based on actual board scores
-                (pl.col('beats') + pl.col('ties') * 0.5).alias(mp_col),
-                ((pl.col('beats') + pl.col('ties') * 0.5) / 
-                 pl.when(pl.col('total_comparisons') >= 1)
-                 .then(pl.col('total_comparisons'))
-                 .otherwise(pl.lit(1))).alias(f'Par_Pct_{pair}')
-            ])
-            .select(unique_cols + [par_col, mp_col, f'Par_Pct_{pair}'])
-        )
-        
-        all_lookups.append((matchpoint_lookup, unique_cols + [par_col], mp_col, f'Par_Pct_{pair}'))
-    
-    # Join all lookups to the original DataFrame
-    result = df
-    for lookup, join_cols, mp_col, pct_col in all_lookups:
-        result = result.join(lookup, on=join_cols, how='left')
-    
-    # Cast matchpoint columns to Float32 for consistency
-    # Percentage columns are already calculated in the lookup tables
-    cast_columns = []
-    for _, _, mp_col, pct_col in all_lookups:
-        cast_columns.extend([
-            pl.col(mp_col).cast(pl.Float32),
-            pl.col(pct_col).cast(pl.Float32)
-        ])
-    
-    return result.with_columns(cast_columns)
+    return add_percentages_against_field(df, [
+        (f'Par_{pair}', f'Score_{pair}', f'MP_Par_{pair}', f'Par_Pct_{pair}') for pair in ('NS', 'EW')
+    ])
 
 
-def compute_mp_percentage_from_score(col: str) -> pl.Expr:
-    """Create matchpoint percentage expression from MP score column.
-
-    Purpose:
-    - Convert raw matchpoint scores to percentage values for standardized analysis
-    - Handle matchpoint normalization with proper division by (MP_Top + 1)
-    - Support percentage-based matchpoint calculations across different field sizes
-    - Generate standardized percentage metrics for comparative analysis
-
-    Parameters:
-    - col: Column name suffix to create percentage expression for
-
-    Input columns:
-    - `MP_{col}`: Raw matchpoint score for the specified column
-    - `MP_Top`: Maximum possible matchpoints for the session
-
-    Output columns:
-    - Returns expression for percentage calculation (not added to DataFrame directly)
-
-    Returns:
-    - pl.Expr: Polars expression for calculating matchpoint percentage (bounded 0-1)
-    """
-    # Ensure Float32 to avoid implicit Float64 upcast
-    # Cap percentage at 1.0 to handle cases where MP scores exceed MP_Top
-    return pl.min_horizontal([
-        (pl.col(f'MP_{col}').cast(pl.Float32))
-        / (pl.col('MP_Top').cast(pl.Float32) + pl.lit(1.0, dtype=pl.Float32)),
-        pl.lit(1.0, dtype=pl.Float32)
-    ]).cast(pl.Float32)
+# Declarer column pair -> the N-S / E-W columns it is picked from: (matchpoints, percentage).
+_DECLARER_MATCHPOINT_SOURCES = {
+    ('MP_DD_Score_Declarer', 'MP_DD_Pct_Declarer'): ('MP_DD_Score', 'DD_Score_Pct'),
+    ('MP_Par_Declarer', 'MP_Par_Pct_Declarer'): ('MP_Par', 'Par_Pct'),
+    ('MP_EV_Score_Declarer', 'MP_EV_Pct_Declarer'): ('MP_EV_Score', 'EV_Score_Pct'),
+    ('MP_EV_Max_Declarer', 'MP_EV_Max_Pct_Declarer'): ('MP_EV_Max', 'EV_Pct_Max'),
+}
 
 
 def compute_declarer_percentages(df: pl.DataFrame) -> pl.DataFrame:
-    """Compute declarer-based MP percentages using existing `MP_*` columns.
+    """Add the declaring side's matchpoints and percentages for DD, par, EV and best EV.
 
-    Purpose:
-    - Calculate matchpoint percentages from declarer perspective for performance analysis
-    - Convert raw matchpoint scores to standardized percentage metrics
-    - Support declarer-focused analysis of double-dummy, par, and expected value performance
-    - Enable comparative analysis across different field sizes and sessions
+    Each is the N-S or the E-W column of the side that declared, so the value is ranked against
+    the scores the field made in declarer's direction. Null on a passed-out board. Until
+    2026-12 every row's value was compared with that row's own score and summed over the board,
+    which gave one number to the whole board.
 
-    Parameters:
-    - df: DataFrame containing matchpoint score columns for declarer analysis
+    Run compute_dd_score_percentages, compute_par_percentages, compute_ev_score_percentages and
+    compute_max_scores first. Par and EV columns stay null when their sources are missing (no
+    par or no single-dummy analysis); the DD columns are required.
 
-    Input columns:
-    - `DD_Score_Pct_NS`, `DD_Score_Pct_EW`: Matchpoints for DD tricks at the table contract
-    - `Declarer_Pair_Direction` or `Pair_Declarer_Direction`: Declaring side
-    - `MP_Par_Declarer`: Raw matchpoints for par score from declarer perspective
-    - `MP_EV_Score_Declarer`: Raw matchpoints for expected value declarer score
-    - `MP_EV_Max_Declarer`: Raw matchpoints for maximum expected value declarer score
-    - `MP_Top`: Maximum possible matchpoints for percentage calculation
-
-    Output columns:
-    - `MP_DD_Pct_Declarer`: Matchpoint percentage for taking DD tricks at the table contract
-    - `MP_Par_Pct_Declarer`: Par score percentage (pl.Float32)
-    - `MP_EV_Pct_Declarer`: Expected value score percentage (pl.Float32)
-    - `MP_EV_Max_Pct_Declarer`: Maximum expected value percentage (pl.Float32)
-
-    Returns:
-    - DataFrame with added declarer percentage columns
+    Output columns: MP_{DD_Score|Par|EV_Score|EV_Max}_Declarer and
+    MP_{DD|Par|EV|EV_Max}_Pct_Declarer (pl.Float32).
     """
     pair_col = (
         'Declarer_Pair_Direction'
@@ -7002,73 +6662,39 @@ def compute_declarer_percentages(df: pl.DataFrame) -> pl.DataFrame:
             "DD_Score_Pct_NS and DD_Score_Pct_EW are required for "
             "MP_DD_Pct_Declarer; run compute_dd_score_percentages first"
         )
-    return df.with_columns([
-        pl.when(pl.col(pair_col) == 'NS')
-        .then(pl.col('DD_Score_Pct_NS'))
-        .when(pl.col(pair_col) == 'EW')
-        .then(pl.col('DD_Score_Pct_EW'))
-        .otherwise(None)
-        .cast(pl.Float32)
-        .alias('MP_DD_Pct_Declarer'),
-        compute_mp_percentage_from_score('Par_Declarer').alias('MP_Par_Pct_Declarer'),
-        compute_mp_percentage_from_score('EV_Score_Declarer').alias('MP_EV_Pct_Declarer'),
-        compute_mp_percentage_from_score('EV_Max_Declarer').alias('MP_EV_Max_Pct_Declarer'),
-    ])
+    expressions = []
+    for targets, sources in _DECLARER_MATCHPOINT_SOURCES.items():
+        for target, source in zip(targets, sources):
+            if f'{source}_NS' in df.columns and f'{source}_EW' in df.columns:
+                value = by_declaring_side(pl.col(f'{source}_NS'), pl.col(f'{source}_EW'), pair_col)
+            else:
+                logger.warning(f"{target} is null: {source}_NS/EW not found")
+                value = pl.lit(None)
+            expressions.append(value.cast(pl.Float32).alias(target))
+    return df.with_columns(expressions)
 
 
 def compute_max_scores(df: pl.DataFrame) -> pl.DataFrame:
-    """Compute maxima across MP-derived columns and their percentages.
+    """Add the best contract's matchpoints and percentage, double dummy and expected value.
 
-    Purpose:
-    - Calculate maximum achievable matchpoint scores across all contract levels
-    - Find best possible double-dummy and expected value scores for each partnership
-    - Generate percentage equivalents of maximum scores for comparative analysis
-    - Support optimal contract identification and performance assessment
+    The best double-dummy score of any contract, and the best expected score, are ranked against
+    the scores of the board's own section (see add_percentages_against_field).
 
-    Parameters:
-    - df: DataFrame containing matchpoint scores for all contract combinations
-
-    Input columns:
-    - `MP_DD_Score_{level}{strain}_{NS|EW}`: Double-dummy matchpoint scores by contract
-    - `MP_EV_{NS|EW}_{declarer}_{strain}_{level}_{V|NV}`: Expected value matchpoint scores
-    - `MP_Top`: Maximum possible matchpoints for percentage calculations
-
-    Output columns:
-    - `MP_DD_Score_Max_{NS|EW}`: Maximum double-dummy matchpoint score (pl.Float32)
-    - `MP_EV_Max_{NS|EW}`: Maximum expected value matchpoint score (pl.Float32)
-    - `DD_Pct_Max_{NS|EW}`: Maximum double-dummy percentage (pl.Float32)
-    - `EV_Pct_Max_{NS|EW}`: Maximum expected value percentage (pl.Float32)
-
-    Returns:
-    - DataFrame with added maximum score and percentage columns
+    Input columns: DD_Score_{level}{strain}_{NS|EW}, EV_Max_{NS|EW}, Score_{NS|EW}, MP_Top.
+    Output columns: MP_DD_Score_Max_{NS|EW}, DD_Pct_Max_{NS|EW}, MP_EV_Max_{NS|EW},
+    EV_Pct_Max_{NS|EW} (pl.Float32). DD_Pct_Max is 0 on a board with a single table.
     """
-    out = df.with_columns([
-        pl.max_horizontal(pl.col('^MP_DD_Score_[1-7][SHDCN]_NS$')).alias('MP_DD_Score_Max_NS'),
-        pl.max_horizontal(pl.col('^MP_DD_Score_[1-7][SHDCN]_EW$')).alias('MP_DD_Score_Max_EW'),
-        pl.max_horizontal(pl.col('^MP_EV_NS_[NS]_[SHDCN]_[1-7]_(V|NV)$')).alias('MP_EV_Max_NS'),
-        pl.max_horizontal(pl.col('^MP_EV_EW_[EW]_[SHDCN]_[1-7]_(V|NV)$')).alias('MP_EV_Max_EW'),
-    ])
-    out = out.with_columns([
-        # Fix DD_Pct_Max to ensure it's bounded between 0 and 1
-        pl.when(pl.col('MP_Top') > 0)
-        .then(
-            pl.min_horizontal([
-                (pl.coalesce([pl.col('MP_DD_Score_Max_NS').cast(pl.Float32), pl.lit(0.0, dtype=pl.Float32)]).cast(pl.Float32))
-                / pl.col('MP_Top').cast(pl.Float32),
-                pl.lit(1.0, dtype=pl.Float32)
-            ])
-        )
-        .otherwise(pl.lit(0.0, dtype=pl.Float32)).alias('DD_Pct_Max_NS'),
-        pl.when(pl.col('MP_Top') > 0)
-        .then(
-            pl.min_horizontal([
-                (pl.coalesce([pl.col('MP_DD_Score_Max_EW').cast(pl.Float32), pl.lit(0.0, dtype=pl.Float32)]).cast(pl.Float32))
-                / pl.col('MP_Top').cast(pl.Float32),
-                pl.lit(1.0, dtype=pl.Float32)
-            ])
-        )
-        .otherwise(pl.lit(0.0, dtype=pl.Float32)).alias('DD_Pct_Max_EW'),
-    ])
+    pairs = ('NS', 'EW')
+    out = df.with_columns(
+        pl.max_horizontal(pl.col(f'^DD_Score_[1-7][SHDCN]_{pair}$')).alias(f'_DD_Score_Max_{pair}') for pair in pairs
+    )
+    out = add_percentages_against_field(out, [
+        (f'_DD_Score_Max_{pair}', f'Score_{pair}', f'MP_DD_Score_Max_{pair}', f'DD_Pct_Max_{pair}') for pair in pairs
+    ]).drop([f'_DD_Score_Max_{pair}' for pair in pairs])
+    out = out.with_columns(
+        pl.when(pl.col('MP_Top') > 0).then(pl.col(f'DD_Pct_Max_{pair}'))
+        .otherwise(pl.lit(0.0, dtype=pl.Float32)).alias(f'DD_Pct_Max_{pair}') for pair in pairs
+    )
     return compute_ev_max_percentages(out)
 
 
@@ -7877,20 +7503,7 @@ def compute_all_score_matchpoints(df: pl.DataFrame, all_score_columns: list[str]
         # If no custom score columns, just process the standard ones
         out = compute_matchpoints_for_scores(out, [])
     
-    # Calculate matchpoints for declarer columns
-    declarer_columns = ['DD_Score_Declarer', 'Par_Declarer', 'EV_Score_Declarer', 'EV_Max_Declarer']
-    # Filter to only include columns that exist in the DataFrame
-    existing_declarer_columns = [col for col in declarer_columns if col in out.columns]
-    if existing_declarer_columns:
-        out = compute_matchpoints_for_scores(out, existing_declarer_columns)
-    
-    # Calculate matchpoints for max columns
-    max_columns = ['EV_Max_NS', 'EV_Max_EW']
-    # Filter to only include columns that exist in the DataFrame
-    existing_max_columns = [col for col in max_columns if col in out.columns]
-    if existing_max_columns:
-        out = compute_matchpoints_for_scores(out, existing_max_columns)
-    
+    # The declarer and EV_Max columns come from compute_declarer_percentages() and compute_max_scores().
     return out
 
 
@@ -8369,10 +7982,6 @@ class MatchPointAugmenter:
         assert 'MP_EV_Score_NS' not in self.df.columns, "_compute_comprehensive_matchpoints: Incorrectly created 'MP_EV_Score_NS' (should only be created by _convert_ev_scores_to_percentages)"
         assert 'MP_EV_Score_EW' not in self.df.columns, "_compute_comprehensive_matchpoints: Incorrectly created 'MP_EV_Score_EW' (should only be created by _convert_ev_scores_to_percentages)"
 
-    def _compute_mp_percentage_from_score(self, col: str) -> pl.Series:
-        """Calculate matchpoint percentage from MP column."""
-        return pl.col(f'MP_{col}') / (pl.col('MP_Top') + 1)
-
     def _compute_partnership_elo_ratings(self) -> None:
         """Calculate Elo pair matchpoint ratings."""
         # Assert required columns exist
@@ -8439,8 +8048,8 @@ class MatchPointAugmenter:
         self._convert_dd_scores_to_percentages()
         self._convert_par_scores_to_percentages()
         self._convert_ev_scores_to_percentages()
-        self._convert_declarer_scores_to_percentages()
         self._identify_maximum_scores()
+        self._convert_declarer_scores_to_percentages()  # reads the EV_Max columns of the step above
         self._calculate_score_differentials()
         
         return self.df

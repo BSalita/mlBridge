@@ -43,6 +43,16 @@ class FieldPercentageTests(unittest.TestCase):
         # E-W's best is -400: better than ten tables, worse than one.
         self.assertAlmostEqual(df["MP_DD_Score_Max_EW"][0], 10.0)
 
+    def test_a_missing_side_is_minus_the_other_side(self):
+        full = board([420, 420, -50], DD_Score_NS=420, DD_Score_EW=-420, DD_Score_4S_EW=-420)
+        gap = full.with_columns(pl.lit(None, pl.Int64).alias("Score_EW"))
+        a, b = (compute_matchpoints_for_scores(compute_dd_score_percentages(df), ["DD_Score_4S_EW"]) for df in (full, gap))
+        self.assertAlmostEqual(b["DD_Score_Pct_EW"][0], 1 / 3, places=6)
+        self.assertEqual(b["MP_DD_Score_4S_EW"].to_list(), [1.0] * 3)
+        self.assertTrue(a.drop("Score_EW").equals(b.drop("Score_EW")))
+        none = compute_dd_score_percentages(gap.with_columns(pl.lit(None, pl.Int64).alias("Score_NS")))
+        self.assertEqual(none["DD_Score_Pct_EW"].null_count(), 3)
+
     def test_the_field_is_the_section(self):
         df = pl.concat([
             board([100, 200, 300], section=1, DD_Score_4S_NS=300, DD_Score_4S_EW=-300, EV_Max_NS=0.0, EV_Max_EW=0.0),

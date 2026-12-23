@@ -4991,6 +4991,16 @@ def matchpoint_field_keys(df: pl.DataFrame) -> list[str]:
     return ['session_id', 'section_id', 'Board'] if 'section_id' in df.columns else ['session_id', 'Board']
 
 
+def field_score(score_col: str, columns: list[str]) -> pl.Expr:
+    """A table's score for one side. When only that side's score is missing, minus the other side's.
+
+    ACBL gives no East-West score for 996,258 tournament results (4% on 2026-12-23), whole boards
+    at a time. Without this, every East-West percentage on those boards would be 0 or empty.
+    """
+    other = {'Score_NS': 'Score_EW', 'Score_EW': 'Score_NS'}.get(score_col)
+    return pl.coalesce(pl.col(score_col), 0 - pl.col(other)) if other in columns else pl.col(score_col)
+
+
 def add_percentages_against_field(df: pl.DataFrame, columns: list[tuple[str, str, str, str]]) -> pl.DataFrame:
     """Matchpoint a value against the scores made at every table of the same board and section.
 
@@ -5009,7 +5019,7 @@ def add_percentages_against_field(df: pl.DataFrame, columns: list[tuple[str, str
     for value_col, score_col, mp_col, pct_col in columns:
         # One line per different score with its number of tables: the join below stays small.
         field = (
-            df.select(*keys, pl.col(score_col).alias('_score'))
+            df.select(*keys, field_score(score_col, df.columns).alias('_score'))
             .drop_nulls('_score')
             .group_by(*keys, '_score')
             .agg(pl.len().alias('_tables'))
@@ -5088,10 +5098,10 @@ def compute_matchpoints_for_scores(df: pl.DataFrame, score_columns: list[str]) -
         
         batch_expressions = []
         for col in batch:
-            comparison_col = _comparison_score_col(col)
+            score = field_score(_comparison_score_col(col), out.columns)
             batch_expressions.append(
-                pl.when(pl.col(col) > pl.col(comparison_col)).then(1.0)
-                .when(pl.col(col) == pl.col(comparison_col)).then(0.5)
+                pl.when(pl.col(col) > score).then(1.0)
+                .when(pl.col(col) == score).then(0.5)
                 .otherwise(pl.lit(0.0, dtype=pl.Float32)).sum().over(field_keys).alias(f'MP_{col}')
             )
         

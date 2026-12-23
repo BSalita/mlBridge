@@ -62,6 +62,22 @@ from mlBridge.logging_config import setup_logger
 logger = setup_logger(__name__)
 
 
+def write_parquet_atomic(df: pl.DataFrame, path: Union[str, pathlib.Path]) -> None:
+    """Write df to path so that a crash never leaves a half-written file there.
+
+    The data goes to "<name>.tmp" beside path, which then replaces path in one step.
+    Until that moment path holds the old file, whole. The disk needs room for both.
+    """
+    path = pathlib.Path(path)
+    tmp = path.with_name(path.name + '.tmp')
+    try:
+        df.write_parquet(tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 # todo: use versions in mlBridge
 def _list_to_ddtable(dd_list: list[list[int]]) -> _DDTable:
     """Convert a 4x5 nested list (NESW x SHDCN) to an endplay DDTable object."""
@@ -1942,7 +1958,7 @@ def estimate_sd_trick_distributions_for_df(df: pl.DataFrame, hrs_cache_df: pl.Da
             sd_probs_chunk_df = _build_sd_probs_df(sd_d)
             sd_probs_chunks.append(sd_probs_chunk_df)
             hrs_cache_df = update_hand_records_cache(hrs_cache_df, sd_probs_chunk_df)
-            hrs_cache_df.write_parquet(cache_file_path)
+            write_parquet_atomic(hrs_cache_df, cache_file_path)
             logger.info(
                 f"Persisted SD cache after {processed} PBNs: {cache_file_path} "
                 f"shape:{hrs_cache_df.shape} ({time.time()-t_flush:.1f}s)"
@@ -3116,9 +3132,7 @@ class SDLeadCache:
                 'Tricks': [self._pending[k] for k in keys],
             }, schema=self._SCHEMA)
             name = f"part-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}.parquet"
-            tmp = self.directory / f".{name}.tmp"
-            part.write_parquet(tmp)
-            os.replace(tmp, self.directory / name)
+            write_parquet_atomic(part, self.directory / name)
         entries.update(self._pending)
         self._pending = {}
 
@@ -7495,7 +7509,7 @@ class DD_SD_Augmenter:
         if self.cache_file_path is None:
             return
         t = time.time()
-        self.hrs_cache_df.write_parquet(self.cache_file_path)
+        write_parquet_atomic(self.hrs_cache_df, self.cache_file_path)
         logger.info(f"Persisted cache after {stage}: {self.cache_file_path} "
                      f"shape:{self.hrs_cache_df.shape} ({time.time()-t:.1f}s)")
 

@@ -944,6 +944,10 @@ def merge_clean_augment_club_dfs(dfs, sd_cache_d, acbl_number):  # todo: acbl_nu
     #assert not df_sections.columns.str.contains(r'^.*_[xy]$').any()
 
     df_events = dfs['event'].rename({'id': 'event_id', 'club_name': 'event_club_name', 'type': 'event_type'}).drop(['created_at', 'updated_at', 'transaction_date', 'deleted_at'])
+    # The one event row still holds the whole session as nested columns ('sessions', 'club', ...). They are
+    # already tables of their own in dfs; joined here they would be copied onto every board result
+    # (722 of 736 MB in a 1,056-row game, 3 to 100 s in every later step).
+    df_events = df_events.drop([name for name, dtype in df_events.schema.items() if dtype.is_nested()])
     print_to_log_info(df_events.head(1))
 
     df_br_b_sections_sessions_events = df_br_b_sections_sessions_clubs.join(df_events, on='event_id', how='left')

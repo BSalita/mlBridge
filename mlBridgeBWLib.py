@@ -1,6 +1,7 @@
 import requests
 from bs4 import BeautifulSoup
 import polars as pl
+from collections import Counter
 from typing import Dict, List, Tuple
 from endplay.parsers import pbn
 from urllib.parse import urlparse, parse_qsl
@@ -10,12 +11,14 @@ import mlBridge.mlBridgeEndplayLib as mlBridgeEndplayLib
 import sys # todo: used for exit(1). keep or return None?
 import re
 import random
+import statistics
 import xml.etree.ElementTree as ET
 import html
+import itertools
 import pathlib
 from tqdm import tqdm
 
-from mlBridge.mlBridgeAugmentLib import AllAugmentations
+from mlBridge.mlBridgeAugmentLib import AllAugmentations, precompute_contract_score_tables
 
 def is_place(text: str) -> bool:
     """A place in the ranking: 8, or 8= for pairs that tie."""
@@ -398,8 +401,142 @@ def read_pbn_file_from_url(source_url=None, msec='1'):
     return file_content
 
 
+AVERAGED_BOARDS_MAX = 8     # boards with a table without a contract that are looked at together
+
+
+def matchpoint_shares(scores: List) -> List:
+    """North-South's share of the matchpoints for each score on one board. None is a table that did not play it: the
+    others are ranked among themselves and scaled up to all tables, as BridgeWebs does it (Neuberg)."""
+    played = [score for score in scores if score is not None]
+    tables = len(scores)
+    if tables < 2:
+        return [None] * tables
+    points = [None if score is None else 2 * sum(score > other for other in played) + sum(score == other for other in played) - 1
+              for score in scores]
+    return [None if p is None else ((p + 1) * tables / len(played) - 1) / (2 * (tables - 1)) for p in points]
+
+
+def boards_with_an_average(tables: List[Dict], published: Dict[Tuple[str, str], float]) -> set:
+    """The boards where the table without a contract got an average, so that nobody played it there.
+
+    The deal file has the same '-' for it as for a board that was passed out. The two give everybody else on that board
+    different matchpoints, so the pairs' published totals tell which it was. A board where they don't
+    (too few pairs, another scoring) is not in the answer and stays passed out.
+
+    tables: one dict per table with board, NS, EW (pair numbers), score (North-South's, 0 without a contract) and
+    no_contract. published: the published total of each ('NS' or 'EW', pair number), a top on one board being 1.
+    """
+    by_board, sat = {}, {}
+    for table in tables:
+        by_board.setdefault(table['board'], []).append(table)
+        for side in ('NS', 'EW'):
+            sat.setdefault((side, table[side]), []).append(table)
+    doubtful = [board for board, rows in by_board.items() if any(row['no_contract'] for row in rows)]
+    if not doubtful or len(doubtful) > AVERAGED_BOARDS_MAX:
+        return set()
+    # A pair that sat at such a table can't be a witness: its average may be anything.
+    witnesses = {pair: rows for pair, rows in sat.items()
+                 if published.get(pair) is not None and not any(row['no_contract'] for row in rows)}
+
+    def shares(board, averaged):
+        rows = by_board[board]
+        return dict(zip(map(id, rows), matchpoint_shares([None if averaged and row['no_contract'] else row['score'] for row in rows])))
+
+    settled = {key: share for board in by_board if board not in doubtful for key, share in shares(board, False).items()}
+    choices = {board: (shares(board, False), shares(board, True)) for board in doubtful}
+
+    def misfit(averaged):
+        """How far each witness's boards are from its published total."""
+        found = dict(settled)
+        for board, choice in zip(doubtful, averaged):
+            found.update(choices[board][choice])
+        off = {}
+        for pair, rows in witnesses.items():
+            own = [found[id(row)] for row in rows]
+            if None not in own:
+                total = sum(own) if pair[0] == 'NS' else len(own) - sum(own)
+                off[pair] = abs(total - published[pair])
+        return off
+
+    guesses = list(itertools.product((False, True), repeat=len(doubtful)))
+    fits = {guess: misfit(guess) for guess in guesses}
+    best = min(guesses, key=lambda guess: sum(fits[guess].values()))
+    averages = set()
+    for i, board in enumerate(doubtful):
+        if not best[i]:
+            continue
+        other = fits[tuple(choice != (j == i) for j, choice in enumerate(best))]
+        judges = [pair for pair, rows in witnesses.items() if pair in fits[best] and any(row['board'] == board for row in rows)]
+        if len(judges) < 2:
+            continue
+        now, then = (sum(fit[pair] for pair in judges) / len(judges) for fit in (fits[best], other))
+        if now <= 0.01 and then >= 2 * now + 0.01:
+            averages.add(board)
+    return averages
+
+
+def leave_out_averages(df: pl.DataFrame, no_contract: set, parser_dfs) -> pl.DataFrame:
+    """Take the tables out that got an average, and give the others on such a board the matchpoints that BridgeWebs gives them.
+
+    no_contract: the (board, N-S pair, E-W pair) of the tables without a contract. Without an average df is returned as it is.
+    """
+    if not no_contract:
+        return df
+    all_scores = precompute_contract_score_tables()[0]
+    tables = []
+    for row in df.select('Board', 'PairId_NS', 'PairId_EW', 'BidLvl', 'BidSuit', 'Tricks', 'Dbl', 'Declarer_Direction', 'Vul_NS', 'Vul_EW').iter_rows(named=True):
+        declared_by_ns = row['Declarer_Direction'] in ('N', 'S')
+        score = 0 if row['BidLvl'] is None else all_scores.get(
+            (row['BidLvl'], row['BidSuit'], row['Tricks'], row['Vul_NS'] if declared_by_ns else row['Vul_EW'], row['Dbl']))
+        if score is None:
+            return df       # a contract that can't be scored: nothing can be told
+        tables.append({'board': row['Board'], 'NS': str(row['PairId_NS']), 'EW': str(row['PairId_EW']), 'score': score if declared_by_ns else -score,
+                       'no_contract': (row['Board'], row['PairId_NS'], row['PairId_EW']) in no_contract})
+    ranked = [(side, str(pair), points, percent) for side, ranking in zip(('NS', 'EW'), parser_dfs) if not ranking.is_empty()
+              for pair, points, percent in ranking.select('pair_number', 'match_points', 'score_percent').iter_rows() if points and percent]
+    boards = Counter(pair for table in tables for pair in (('NS', table['NS']), ('EW', table['EW'])))
+    # Matchpoints for a top. The median, because clubs may print a low percentage as 40%, whatever the matchpoints are.
+    tops = [points / percent * 100 / boards[side, pair] for side, pair, points, percent in ranked if boards[side, pair]]
+    top = statistics.median(tops) if tops else 0
+    if not top:
+        return df
+    averages = boards_with_an_average(tables, {(side, pair): points / top for side, pair, points, _ in ranked})
+    if not averages:
+        return df
+    by_board = {}
+    for i, table in enumerate(tables):
+        by_board.setdefault(table['board'], []).append(i)
+    points = {}
+    for board, rows in by_board.items():
+        scores = [None if board in averages and tables[i]['no_contract'] else tables[i]['score'] for i in rows]
+        for i, share in zip(rows, matchpoint_shares(scores)):
+            points[i] = (None, None) if share is None else (share * (len(rows) - 1), (1 - share) * (len(rows) - 1))
+    left_out = pl.Series([tables[i]['board'] in averages and tables[i]['no_contract'] for i in range(len(tables))])
+    return df.with_columns(
+        pl.Series('MP_NS', [points[i][0] for i in range(len(tables))], pl.Float64),
+        pl.Series('MP_EW', [points[i][1] for i in range(len(tables))], pl.Float64),
+    ).filter(~left_out)
+
+
+def boards_left_out(df: pl.DataFrame, pair_direction: str, pair_number: str) -> List[int]:
+    """The boards of this pair that have no result at its table, because it got an average there."""
+    if 'ScoreTable' not in df.columns or df.is_empty():
+        return []
+    kept = set(df.filter(pl.col(f'PairId_{pair_direction}') == str(pair_number))['Board'])
+    boards = []
+    for board, table in df.select('Board', 'ScoreTable').unique('Board').iter_rows():
+        column = [header['name'] for header in table['headers']].index(f'PairId_{pair_direction}')
+        if board not in kept and any(row[column] == str(pair_number) for row in table['rows']):
+            boards.append(board)
+    return sorted(boards)
+
+
 def merge_parsed_and_pbn_dfs(path_url,boards,parser_dfs):
     df = mlBridgeEndplayLib.endplay_boards_to_df({path_url:boards})
+    df = df.with_columns(pl.when(pl.col('Contract').str.to_lowercase().is_in(['p', 'ap', 'pass', 'all pass', 'passed out']))
+                         .then(pl.lit('PASS')).otherwise(pl.col('Contract')).alias('Contract'))
+    # '-' in the deal file: passed out, or an average for a board that was not played at that table.
+    no_contract = set(df.filter(pl.col('Contract').is_in(['', '-'])).select('board_num', 'PairId_NS', 'PairId_EW').iter_rows())
     parser_df_ns = parser_dfs[0].with_columns([
         pl.col('pair_number').cast(pl.Utf8),
         pl.col('players').str.split('&').list.get(0).str.strip_chars().alias('Player_Name_N'),
@@ -425,6 +562,7 @@ def merge_parsed_and_pbn_dfs(path_url,boards,parser_dfs):
     }).drop('direction')
     df = df.join(parser_df_ew, left_on='PairId_EW', right_on='PairId_EW', how='left')
     df = mlBridgeEndplayLib.convert_endplay_df_to_mlBridge_df(df)
+    df = leave_out_averages(df, no_contract, parser_dfs)
     #pmb = PBNResultsCalculator()
     return df
 

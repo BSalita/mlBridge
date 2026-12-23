@@ -17,6 +17,11 @@ from tqdm import tqdm
 
 from mlBridge.mlBridgeAugmentLib import AllAugmentations
 
+def is_place(text: str) -> bool:
+    """A place in the ranking: 8, or 8= for pairs that tie."""
+    return text.strip().strip('=').strip().isdigit()
+
+
 class BridgeWebResultsParser:
     """
     Parser for bridge tournament results from BridgeWebs HTML pages.
@@ -105,7 +110,7 @@ class BridgeWebResultsParser:
             if any('brx_title' in c.get('class', []) for c in cells): continue
 
             if current_section and len(cells) >= 5 and ('brx_even_lg' in row.get('class', []) or 'brx_odd_lg' in row.get('class', [])):
-                if not cells[0].get_text(strip=True).isdigit(): continue
+                if not is_place(cells[0].get_text(strip=True)): continue
                 try:
                     result = {
                         'position': cells[0].get_text(strip=True),
@@ -210,7 +215,7 @@ class BridgeWebResultsParser:
                 continue
 
             # This should be a data row
-            if current_section and cells[col_indices['pos']].get_text(strip=True).isdigit():
+            if current_section and is_place(cells[col_indices['pos']].get_text(strip=True)):
                 # Check if we have enough cells for the required columns
                 max_needed_index = max(col_indices[k] for k in required_keys)
                 if len(cells) <= max_needed_index:

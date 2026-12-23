@@ -4,7 +4,7 @@ import polars as pl
 from collections import Counter
 from typing import Dict, List, Tuple
 from endplay.parsers import pbn
-from urllib.parse import urlparse, parse_qsl
+from urllib.parse import urljoin, urlparse, parse_qsl
 import streamlit as st
 import mlBridge.mlBridgeEndplayLib as mlBridgeEndplayLib
 #from mlBridge.mlBridgePostmortemLib import PBNResultsCalculator
@@ -25,6 +25,57 @@ def is_place(text: str) -> bool:
     return text.strip().strip('=').strip().isdigit()
 
 
+BRIDGEWEBS_DOMAIN = 'bridgewebs.com'
+MAX_REDIRECTS = 5
+MAX_PAGE_BYTES = 10_000_000
+
+
+def bridgewebs_address(url: str, params: Dict | None = None) -> str:
+    """The address exactly as requests opens it. ValueError when it is not a page of BridgeWebs.
+
+    urlparse and requests read a backslash, a control character or a user name in an address differently, so such
+    an address is refused.
+    """
+    url = (url or '').strip()
+    if '\\' in url or any(ord(character) < 32 or ord(character) == 127 for character in url):
+        raise ValueError("The address has characters that are not allowed.")
+    if urlparse(url).scheme.lower() in ('http', 'https'):
+        try:
+            url = requests.Request('GET', url, params=params).prepare().url
+            parsed = urlparse(url)
+            host, port = parsed.hostname or '', parsed.port
+        except (requests.RequestException, ValueError) as exc:
+            raise ValueError(f"The address can't be read: {exc}") from exc
+        if '@' not in parsed.netloc and port in (None, 80, 443) and (host == BRIDGEWEBS_DOMAIN or host.endswith('.' + BRIDGEWEBS_DOMAIN)):
+            return url
+    raise ValueError(f"Only results pages of {BRIDGEWEBS_DOMAIN} are read, e.g. https://www.{BRIDGEWEBS_DOMAIN}/cgi-bin/bwoq/bw.cgi?pid=display_rank&event=...&club=...")
+
+
+def fetch_bridgewebs(url: str, params: Dict | None = None, headers: Dict | None = None, cookies: Dict | None = None, timeout: int = 30) -> bytes:
+    """The body of a page of BridgeWebs. Every redirect is checked like the address itself."""
+    for _hop in range(MAX_REDIRECTS + 1):
+        url = bridgewebs_address(url, params)
+        with requests.get(url, headers=headers, cookies=cookies, timeout=timeout, stream=True, allow_redirects=False) as response:
+            if response.is_redirect:
+                url, params = urljoin(url, response.headers['Location']), None      # the new address has its own
+                continue
+            response.raise_for_status()
+            body = bytearray()
+            for chunk in response.iter_content(65536):
+                body += chunk
+                if len(body) > MAX_PAGE_BYTES:
+                    raise ValueError(f"The page is larger than {MAX_PAGE_BYTES // 1_000_000} MB.")
+            return bytes(body)
+    raise ValueError(f"More than {MAX_REDIRECTS} redirects.")
+
+
+def _decoded(body: bytes) -> str:
+    try:
+        return body.decode('utf-8')
+    except UnicodeDecodeError:
+        return body.decode('cp1252', errors='replace')
+
+
 class BridgeWebResultsParser:
     """
     Parser for bridge tournament results from BridgeWebs HTML pages.
@@ -43,9 +94,7 @@ class BridgeWebResultsParser:
             headers = {
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
             }
-            response = requests.get(url, headers=headers, timeout=self.timeout)
-            response.raise_for_status()
-            self.soup = BeautifulSoup(response.content, 'html.parser')
+            self.soup = BeautifulSoup(fetch_bridgewebs(url, headers=headers, timeout=self.timeout), 'html.parser')
             return True
         except requests.RequestException as e:
             print(f"Error fetching URL: {e}")
@@ -85,9 +134,7 @@ class BridgeWebResultsParser:
             'mod': 'Results', 'ekey': ekey, 'rand': str(random.random()),
         }
         try:
-            response = requests.get(base_url, params=params, cookies=cookies, headers=headers, timeout=self.timeout)
-            response.raise_for_status()
-            return response.text
+            return _decoded(fetch_bridgewebs(base_url, params, headers, cookies, self.timeout))
         except requests.RequestException as e:
             print(f"An error occurred during XML data request: {e}")
             return None
@@ -391,12 +438,7 @@ def read_pbn_file_from_url(source_url=None, msec='1'):
     print(f"Referer: {source_url}")
     
     # Make the GET request (equivalent to curl --silent --show-error --fail)
-    response = requests.get(url, params=params, headers=headers)
-    
-    # Raise an exception for bad status codes (equivalent to --fail)
-    response.raise_for_status()
-    
-    file_content = response.content.decode('utf-8')
+    file_content = fetch_bridgewebs(url, params, headers).decode('utf-8')
             
     return file_content
 

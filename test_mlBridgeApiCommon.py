@@ -27,6 +27,14 @@ class ApiCommonTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             api_common.prepare_sql("COPY self TO 'x'", "club_board_results")
 
+    def test_one_select_includes_pivot_and_explain(self) -> None:
+        pivot = "PIVOT self ON Vul USING avg(Pct) GROUP BY Contract"
+        for sql in (pivot, f"WITH a AS (SELECT * FROM self) SELECT * FROM ({pivot})", "EXPLAIN SELECT a FROM self"):
+            api_common.assert_readonly_sql(sql)
+        for sql in (f"COPY ({pivot}) TO 'x'", f"CREATE TABLE t AS {pivot}", f"{pivot}; {pivot}", "EXPLAIN ANALYZE COPY self TO 'x'"):
+            with self.subTest(sql=sql), self.assertRaisesRegex(ValueError, "Only one SELECT"):
+                api_common.assert_readonly_sql(sql)
+
     def test_kept_database_answers_like_one_of_its_own(self) -> None:
         """The full tests are in the two apps that run this code (test_bridge_api_common.py)."""
         with tempfile.TemporaryDirectory() as tmp:

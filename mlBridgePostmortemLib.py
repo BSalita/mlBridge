@@ -20,7 +20,7 @@ import json
 import platform
 import sys
 from datetime import datetime, timezone
-from typing import Dict, List, Mapping, Optional, Any, Union
+from typing import Callable, Dict, List, Mapping, Optional, Any, Union
 
 from mlBridge.mlBridgeLib import cast_numeric_display_columns
 from mlBridge.postmortem_section_help import section_help_for_players, section_waits_on_row_click
@@ -201,6 +201,44 @@ def when_connection_free(call, timeout_s: float = CONNECTION_BUSY_TIMEOUT_S):
             time.sleep(_CONNECTION_BUSY_PAUSE_S)
 
 
+def open_game_table(df: pl.DataFrame, connect: Callable[[], Any], *, same_deals: bool = False) -> Any:
+    """Open one game in the session: a new connection with the game's rows as the table "self".
+
+    A registered frame is described to DuckDB again for every query, which costs more than the query for a
+    frame of about 6,800 columns; a table is described once.
+
+    Each game gets a connection of its own. Nothing of the game before it is left there: a frame registered
+    as "self" would hide the new table, and the page would show the earlier game without a word. Replacing
+    the table on one connection also keeps the memory of every game opened before.
+
+    connect opens a session connection the way the app wants it. same_deals: the session's deals stay the same
+    (new columns, another player), so a hand_expectations table made for them is taken along. The session gets
+    the connection when the table is complete; a run that stops earlier leaves the game before it as it was.
+    """
+    con = connect()
+    con.register("_game_frame", df)
+    con.execute('CREATE TABLE "self" AS SELECT * FROM _game_frame')
+    con.unregister("_game_frame")
+    same_deals = same_deals and bool(st.session_state.get("hand_expectations_attached"))
+    if same_deals:
+        con.register(HAND_EXPECTATIONS_TABLE, st.session_state.hand_expectations_df)
+    st.session_state.hand_expectations_attached = same_deals
+    # The apps keep their connection under one name or the other.
+    st.session_state.db_connection = con
+    st.session_state.con = con
+    return con
+
+
+def close_game_table() -> None:
+    """Forget the open game's tables. The next call for the session's connection opens an empty one.
+
+    The connection is let go, not closed: a run that is being replaced may still be inside a query on it.
+    """
+    for name in ("db_connection", "con"):
+        st.session_state.pop(name, None)
+    st.session_state.hand_expectations_attached = False
+
+
 def query_reads_own_table(query: str) -> bool:
     """True when the query names one of OWN_TABLES, so FROM "self" is not added to it."""
     lowered = query.lower()
@@ -232,6 +270,7 @@ def attach_hand_expectations(con: Any, df: pl.DataFrame) -> None:
     when_connection_free(
         lambda: con.register(HAND_EXPECTATIONS_TABLE, st.session_state.hand_expectations_df)
     )
+    st.session_state.hand_expectations_attached = True      # for the open game, see open_game_table
 
 
 def sidebar_report_buttons(con: Any, button_ids: tuple[str, ...]) -> None:
@@ -507,7 +546,8 @@ class PostmortemBase(ABC):
             con = self.get_session_duckdb_connection()
             # Validate the single source of truth is registered by the app
             try:
-                when_connection_free(lambda: con.execute('DESCRIBE "self"').fetchall())
+                # DESCRIBE lists every column, and a report asks this once per table
+                when_connection_free(lambda: con.execute('SELECT 1 FROM "self" LIMIT 0').fetchall())
             except Exception:
                 st.info("Data is loading... Please wait for processing to complete.")
                 return None

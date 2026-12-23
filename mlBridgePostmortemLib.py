@@ -257,6 +257,62 @@ def with_from_self(query: str) -> str:
     return query if named or query_reads_own_table(query) else 'FROM "self" ' + query
 
 
+# chat_input_on_submit shows the visitor's own SQL under keys that begin like this; every other table is a report's.
+VISITOR_SQL_KEY = "user_query_main_doit_"
+# A saved game with all its columns has up to 12 MB.
+VISITOR_ANSWER_ROWS = 100_000
+VISITOR_ANSWER_BYTES = 100_000_000
+
+
+def read_limited(con: Any, query: str, max_rows: int = VISITOR_ANSWER_ROWS, max_bytes: int = VISITOR_ANSWER_BYTES) -> tuple:
+    """(answer, cut): the first rows of the answer, read piece by piece while DuckDB makes it.
+
+    DuckDB's memory limit does not count an answer that .pl() builds outside it, so a long one can fill the
+    server's memory. Here DuckDB stops as soon as max_rows or max_bytes is reached.
+    """
+    import pyarrow as pa
+
+    reader = con.sql(query).to_arrow_reader(2048)
+    pieces, rows, size = [], 0, 0
+    try:
+        for piece in reader:
+            pieces.append(piece)
+            rows, size = rows + piece.num_rows, size + piece.nbytes
+            if rows > max_rows or size > max_bytes:
+                break
+        answer = pl.from_arrow(pa.Table.from_batches(pieces, schema=reader.schema))
+        return answer.head(max_rows), rows > max_rows or size > max_bytes
+    finally:
+        reader.close()
+
+
+def show_visitor_answer(con: Any, query: str, key: str, height_rows: Optional[int] = 4) -> Optional[pl.DataFrame]:
+    """Show the answer to SQL that a visitor typed, as ShowDataFrameTable does, but no more of it than
+    VISITOR_ANSWER_ROWS and VISITOR_ANSWER_BYTES. A note under the table says when it was cut."""
+    import streamlitlib
+
+    if st.session_state.show_sql_query:
+        st.text(f"SQL Query: {query}")
+    query = with_from_self(query)
+    try:
+        try:
+            when_connection_free(lambda: con.execute('SELECT 1 FROM "self" LIMIT 0').fetchall())
+        except Exception:
+            st.info("Data is loading... Please wait for processing to complete.")
+            return None
+        answer, cut = when_connection_free(lambda: read_limited(con, query))
+        answer = cast_numeric_display_columns(answer)
+        st.text(f"Result is a dataframe of {len(answer)} rows.")
+        streamlitlib.ShowDataFrameTable(answer, key, height_rows=height_rows)
+        if cut:
+            st.info(f"The answer is longer than this table: only its first {len(answer):,} rows were read. "
+                    "Ask for fewer rows or columns, or let the query count or average them.")
+    except Exception as e:
+        st.error(f"duckdb exception: error:{e} query:{query}")
+        return None
+    return answer
+
+
 def attach_hand_expectations(con: Any, df: pl.DataFrame) -> None:
     """Build the session's hand_expectations table for the Hand Expectations button.
 

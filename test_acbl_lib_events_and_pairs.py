@@ -41,6 +41,8 @@ class OneWinnerPairTests(unittest.TestCase):
             "direction": ["NS", "EW", None, None, None, None, None],
         })
         ns, ew = pair_summaries_by_direction(pairs)
+        self.assertEqual((ns["pair_summary_id"].to_list(), ew["pair_summary_id"].to_list()), ([1], [2]))
+        ns, ew = pair_summaries_by_direction(pairs, one_winner=True)
         # Section 30 repeats number 1, so none of its pairs can be placed.
         self.assertEqual(ns["pair_summary_id"].to_list(), [1, 3, 4])
         self.assertEqual(ew["pair_summary_id"].to_list(), [2, 3, 4])

@@ -900,18 +900,23 @@ def create_club_dfs(data):
 
 
 
-def pair_summaries_by_direction(df_pair_summaries):
+def pair_summaries_by_direction(df_pair_summaries, one_winner=False):
     """(pairs that can sit N-S, pairs that can sit E-W).
 
     A pair of a one-winner (Howell) game has no direction: it sits N-S on some boards and E-W on
-    others, and its number identifies it, so it is in both. Sections without directions that
-    repeat a pair number are in neither; their results stay without player names.
+    others, and its number identifies it. By default it is in neither, so its results stay
+    without player names. With one_winner it is in both, unless its section repeats a pair number.
     """
-    either_way = pl.col('direction').is_null() & pl.struct('section_id', 'pair_number').is_unique().all().over('section_id')
-    return tuple(df_pair_summaries.filter((pl.col('direction') == direction) | either_way) for direction in ('NS', 'EW'))
+    direction = pl.col('direction')
+    either_way = pl.lit(False)
+    if one_winner:
+        either_way = direction.is_null() & pl.struct('section_id', 'pair_number').is_unique().all().over('section_id')
+    return tuple(df_pair_summaries.filter((direction == side) | either_way) for side in ('NS', 'EW'))
 
 
-def merge_clean_augment_club_dfs(dfs, sd_cache_d, acbl_number):  # todo: acbl_number obsolete?
+def merge_clean_augment_club_dfs(dfs, sd_cache_d, acbl_number, one_winner=False):  # todo: acbl_number obsolete?
+    # one_winner: name the players of one-winner (Howell) games. Leave it off until the reports read
+    # both directions of a pair: they would cover about half of its boards without saying so.
 
     print_to_log_info('merge_clean_augment_club_dfs: dfs keys:', dfs.keys())
 
@@ -969,7 +974,7 @@ def merge_clean_augment_club_dfs(dfs, sd_cache_d, acbl_number):  # todo: acbl_nu
     df_pair_summaries = dfs['pair_summaries'].rename({'id': 'pair_summary_id'}).drop(['created_at', 'updated_at', 'transaction_date'])
     print_to_log_info(df_pair_summaries.head(1))
 
-    df_pairs_ns, df_pairs_ew = pair_summaries_by_direction(df_pair_summaries)
+    df_pairs_ns, df_pairs_ew = pair_summaries_by_direction(df_pair_summaries, one_winner)
     df_br_b_pair_summary_ns = df_pairs_ns.with_columns(pl.col('pair_number').alias('ns_pair'), pl.col('section_id').alias('section_id'))
     #assert not df_br_b_pair_summary_ns.columns.str.contains(r'^.*_[xy]$').any()
     df_br_b_pair_summary_ew = df_pairs_ew.with_columns(pl.col('pair_number').alias('ew_pair'), pl.col('section_id').alias('section_id'))

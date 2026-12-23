@@ -900,6 +900,17 @@ def create_club_dfs(data):
 
 
 
+def pair_summaries_by_direction(df_pair_summaries):
+    """(pairs that can sit N-S, pairs that can sit E-W).
+
+    A pair of a one-winner (Howell) game has no direction: it sits N-S on some boards and E-W on
+    others, and its number identifies it, so it is in both. Sections without directions that
+    repeat a pair number are in neither; their results stay without player names.
+    """
+    either_way = pl.col('direction').is_null() & pl.struct('section_id', 'pair_number').is_unique().all().over('section_id')
+    return tuple(df_pair_summaries.filter((pl.col('direction') == direction) | either_way) for direction in ('NS', 'EW'))
+
+
 def merge_clean_augment_club_dfs(dfs, sd_cache_d, acbl_number):  # todo: acbl_number obsolete?
 
     print_to_log_info('merge_clean_augment_club_dfs: dfs keys:', dfs.keys())
@@ -958,9 +969,10 @@ def merge_clean_augment_club_dfs(dfs, sd_cache_d, acbl_number):  # todo: acbl_nu
     df_pair_summaries = dfs['pair_summaries'].rename({'id': 'pair_summary_id'}).drop(['created_at', 'updated_at', 'transaction_date'])
     print_to_log_info(df_pair_summaries.head(1))
 
-    df_br_b_pair_summary_ns = df_pair_summaries.filter(pl.col('direction') == 'NS').with_columns(pl.col('pair_number').alias('ns_pair'), pl.col('section_id').alias('section_id'))
+    df_pairs_ns, df_pairs_ew = pair_summaries_by_direction(df_pair_summaries)
+    df_br_b_pair_summary_ns = df_pairs_ns.with_columns(pl.col('pair_number').alias('ns_pair'), pl.col('section_id').alias('section_id'))
     #assert not df_br_b_pair_summary_ns.columns.str.contains(r'^.*_[xy]$').any()
-    df_br_b_pair_summary_ew = df_pair_summaries.filter(pl.col('direction') == 'EW').with_columns(pl.col('pair_number').alias('ew_pair'), pl.col('section_id').alias('section_id'))
+    df_br_b_pair_summary_ew = df_pairs_ew.with_columns(pl.col('pair_number').alias('ew_pair'), pl.col('section_id').alias('section_id'))
     #assert not df_br_b_pair_summary_ew.columns.str.contains(r'^.*_[xy]$').any()
 
     df_players = dfs['players'].drop(['id', 'created_at', 'updated_at', 'transaction_date']).rename({'id_number': 'player_number', 'name': 'player_name'})
@@ -1871,42 +1883,33 @@ def parse_acbl_events_from_html(html_content, base_url):
         reverse=True
     ))
     
-    # Extract event information from table rows
-    msgs = []
-    club_ids = []
-    for k, v in sorted_anchor_d.items():
-        try:
-            td_elements = v.parent.parent.find_all('td')
-            if len(td_elements) >= 6:
-                msg = ', '.join([
-                    td_elements[i].text.replace('\n', '').strip() 
-                    for i in [0, 1, 2, 3, 5]  # event_id, date, club, event, score
-                ])
-                msgs.append(msg)
-                
-                # Extract club_id from any column that has a club-results link
-                club_id_found = None
-                for td in td_elements:
-                    club_link = td.find('a', href=re.compile(r'/club-results/\d+$'))
-                    if club_link and 'href' in club_link.attrs:
-                        # Extract club ID from href like "/club-results/267096"
-                        club_href = club_link['href']
-                        club_id_match = re.search(r'/club-results/(\d+)$', club_href)
-                        if club_id_match:
-                            club_id_found = club_id_match.group(1)
-                            break
-                club_ids.append(club_id_found)
-        except (AttributeError, IndexError):
-            msgs.append(f"Event {k} (parsing error)")
-            club_ids.append(None)
-    
-    # Build results dictionary
+    # One event at a time, so a row that cannot be read never moves the text of the next event.
     my_results_details_data = {}
-    for (event_id, href), msg, club_id in zip(sorted_anchor_d.items(), msgs, club_ids):
-        detail_url = 'https://my.acbl.org' + href['href']
-        my_results_details_data[event_id] = (base_url, detail_url, msg, club_id)
-    
+    for event_id, anchor in sorted_anchor_d.items():
+        msg, club_id = _event_row_text(event_id, anchor)
+        my_results_details_data[event_id] = (base_url, 'https://my.acbl.org' + anchor['href'], msg, club_id)
+
     return my_results_details_data
+
+
+def _event_row_text(event_id, anchor):
+    """(description, club id or None) from the table row that holds an event's link.
+
+    The description joins event id, date, club, event and score. A row with fewer than the six
+    expected cells keeps the cells it has.
+    """
+    row = anchor.find_parent('tr')
+    cells = row.find_all('td') if row is not None else []
+    text = [cell.text.replace('\n', '').strip() for cell in cells]
+    if len(text) >= 6:
+        msg = ', '.join(text[i] for i in (0, 1, 2, 3, 5))
+    else:
+        msg = ', '.join(t for t in text if t) or f"Event {event_id}"
+    for cell in cells:
+        club_link = cell.find('a', href=re.compile(r'/club-results/\d+$'))
+        if club_link:
+            return msg, club_link['href'].rsplit('/', 1)[-1]
+    return msg, None
 
 
 def extract_json_from_var_data(html_content):

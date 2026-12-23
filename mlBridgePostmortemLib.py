@@ -13,6 +13,7 @@ import streamlit_chat
 from streamlit_extras.bottom_container import bottom
 from stqdm import stqdm
 import pathlib
+import re
 import subprocess
 import time
 import duckdb
@@ -239,10 +240,21 @@ def close_game_table() -> None:
     st.session_state.hand_expectations_attached = False
 
 
+# A table after FROM in any case and spacing (a line break too), quoted or not.
+_FROM_OWN_TABLE = re.compile(rf'\bfrom\s+"?(?:{"|".join(OWN_TABLES)})"?(?!\w)', re.IGNORECASE)
+_FROM_SELF = re.compile(r'\bfrom(\s+)"?self"?(?!\w)', re.IGNORECASE)
+
+
 def query_reads_own_table(query: str) -> bool:
     """True when the query names one of OWN_TABLES, so FROM "self" is not added to it."""
-    lowered = query.lower()
-    return any(f"from {table}" in lowered for table in OWN_TABLES)
+    return bool(_FROM_OWN_TABLE.search(query))
+
+
+def with_from_self(query: str) -> str:
+    """The query as DuckDB gets it: FROM "self" in front when it names no table of the session (DuckDB's
+    FROM-first syntax), and "self" quoted, so that DuckDB never looks for a Python variable of that name."""
+    query, named = _FROM_SELF.subn(r'FROM\1"self"', query)
+    return query if named or query_reads_own_table(query) else 'FROM "self" ' + query
 
 
 def attach_hand_expectations(con: Any, df: pl.DataFrame) -> None:
@@ -535,12 +547,7 @@ class PostmortemBase(ABC):
         if show_sql_query and st.session_state.show_sql_query:
             st.text(f"SQL Query: {query}")
 
-        # Normalize/prepend FROM "self" to avoid Python replacement scans on the instance variable `self`
-        if 'from "self"' not in query.lower():
-            query = query.replace('FROM self', 'FROM "self"')
-            query = query.replace('from self', 'FROM "self"')
-        if 'from "self"' not in query.lower() and not query_reads_own_table(query):
-            query = 'FROM "self" ' + query
+        query = with_from_self(query)
 
         try:
             con = self.get_session_duckdb_connection()

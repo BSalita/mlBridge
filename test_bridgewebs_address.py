@@ -36,7 +36,8 @@ def test_pages_of_bridgewebs(address):
 @pytest.mark.parametrize("address", [
     "", "irelandimps", "www.bridgewebs.com/x", "http://127.0.0.1/", "http://localhost:8080/bridgewebs.com", "https://example.com/?u=www.bridgewebs.com",
     "https://bridgewebs.com.example.com/", "https://notbridgewebs.com/", "https://www.bridgewebs.com@example.com/", "https://example.com\\@www.bridgewebs.com/",
-    "https://www.bridgewebs.com:8080/", "https://www.bridgewebs.com:x/", "file://www.bridgewebs.com/x", "ftp://www.bridgewebs.com/x", "https://www.bridgewebs.com/\r\nHost: x"])
+    "https://www.bridgewebs.com:8080/", "https://www.bridgewebs.com:x/", "file://www.bridgewebs.com/x", "ftp://www.bridgewebs.com/x", "https://www.bridgewebs.com/\r\nHost: x",
+    "http://[2001:db8::1%25www.bridgewebs.com]/"])
 def test_other_addresses(address, web):
     with pytest.raises(ValueError):
         bw.bridgewebs_address(address)

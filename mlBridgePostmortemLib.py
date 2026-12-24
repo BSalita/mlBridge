@@ -259,9 +259,22 @@ def with_from_self(query: str) -> str:
 
 # chat_input_on_submit shows the visitor's own SQL under keys that begin like this; every other table is a report's.
 VISITOR_SQL_KEY = "user_query_main_doit_"
-# A saved game with all its columns has up to 12 MB.
+# A saved game with all its columns has up to 12 MB. The table for the browser takes about 50 times the size of the answer.
 VISITOR_ANSWER_ROWS = 100_000
-VISITOR_ANSWER_BYTES = 100_000_000
+VISITOR_ANSWER_BYTES = 20_000_000
+
+
+def distinct_names(names: List[str]) -> List[str]:
+    """The column names as .pl() gives them: a name that comes again (SELECT Board, * ...) gets _1, _2 and so on."""
+    seen, answer = set(), []
+    for name in names:
+        new, count = name, 0
+        while new.lower() in seen:
+            count += 1
+            new = f"{name}_{count}"
+        seen.add(new.lower())
+        answer.append(new)
+    return answer
 
 
 def read_limited(con: Any, query: str, max_rows: int = VISITOR_ANSWER_ROWS, max_bytes: int = VISITOR_ANSWER_BYTES) -> tuple:
@@ -273,14 +286,17 @@ def read_limited(con: Any, query: str, max_rows: int = VISITOR_ANSWER_ROWS, max_
     import pyarrow as pa
 
     reader = con.sql(query).to_arrow_reader(2048)
+    names = distinct_names(reader.schema.names)
     pieces, rows, size = [], 0, 0
     try:
         for piece in reader:
-            pieces.append(piece)
             rows, size = rows + piece.num_rows, size + piece.nbytes
+            if size > max_bytes:        # a few long cells can fill a piece: only the rows that still fit are kept
+                piece = piece.slice(0, max(0, int(piece.num_rows * (1 - (size - max_bytes) / piece.nbytes))))
+            pieces.append(piece)
             if rows > max_rows or size > max_bytes:
                 break
-        answer = pl.from_arrow(pa.Table.from_batches(pieces, schema=reader.schema))
+        answer = pl.from_arrow(pa.Table.from_batches(pieces, schema=reader.schema).rename_columns(names))
         return answer.head(max_rows), rows > max_rows or size > max_bytes
     finally:
         reader.close()
@@ -293,10 +309,12 @@ def show_visitor_answer(con: Any, query: str, key: str, height_rows: Optional[in
 
     if st.session_state.show_sql_query:
         st.text(f"SQL Query: {query}")
-    query = with_from_self(query)
+    asked, query = query, with_from_self(query)
     try:
         try:
             when_connection_free(lambda: con.execute('SELECT 1 FROM "self" LIMIT 0').fetchall())
+        except duckdb.InterruptException:
+            raise
         except Exception:
             st.info("Data is loading... Please wait for processing to complete.")
             return None
@@ -307,6 +325,12 @@ def show_visitor_answer(con: Any, query: str, key: str, height_rows: Optional[in
         if cut:
             st.info(f"The answer is longer than this table: only its first {len(answer):,} rows were read. "
                     "Ask for fewer rows or columns, or let the query count or average them.")
+    except duckdb.InterruptException:
+        # Every new question asks the ones before it again, within one time limit. One that takes too long is not
+        # asked again, or the questions after it would never get an answer.
+        st.session_state.sql_queries = [one for one in st.session_state.get("sql_queries", []) if one[1] != asked]
+        st.error("This question was interrupted because it took too long. Ask for fewer rows or columns, or ask it alone.")
+        return None
     except Exception as e:
         st.error(f"duckdb exception: error:{e} query:{query}")
         return None

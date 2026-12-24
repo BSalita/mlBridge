@@ -34,6 +34,7 @@ class VisitorAnswerTests(unittest.TestCase):
 
     def test_a_normal_answer_is_whole(self) -> None:
         for query in ("SELECT * FROM self", "SELECT * FROM\nself WHERE n > 100", "SELECT s, COUNT(*) AS c, AVG(f) AS a, SUM(n) AS t FROM self GROUP BY s ORDER BY s",
+                      "SELECT s, * FROM self", "SELECT * FROM self a JOIN self b ON a.n = b.n", "SELECT count(*), count(*), n AS a, n AS A, n AS a FROM self GROUP BY n ORDER BY n",
                       "SELECT max(n) AS m", "SELECT 1::DECIMAL(9, 2) AS x, 5::HUGEINT AS y, TIMESTAMP '2026-01-01' AS z FROM self", "DESCRIBE SELECT * FROM self"):
             with self.subTest(query=query):
                 answer, notes, errors = self.show(query)
@@ -44,12 +45,15 @@ class VisitorAnswerTests(unittest.TestCase):
 
     def test_a_long_answer_is_cut_and_the_page_says_so(self) -> None:
         with patch.object(lib, "read_limited", lambda con, query, read=lib.read_limited: read(con, query, 5000, 1_000_000)):
-            for query, rows in (("SELECT range AS r FROM self, range(1000000)", 5000), ("SELECT repeat('x', 1000) AS t FROM self, range(1000000)", 2048)):
+            for query, rows in (("SELECT range AS r FROM self, range(1000000)", 5000), ("SELECT repeat('x', 1000) AS t FROM self, range(1000000)", 1000),
+                                ("SELECT repeat('x', 400000) AS t FROM self", 2)):
                 with self.subTest(query=query):
                     started = time.monotonic()
                     answer, notes, errors = self.show(query)
-                    self.assertEqual((answer.height, errors, len(notes)), (rows, [], 1))
-                    self.assertIn(f"first {rows:,} rows", notes[0])
+                    self.assertEqual((errors, len(notes)), ([], 1))
+                    self.assertTrue(0 < answer.height <= rows, answer.height)
+                    self.assertLess(answer.estimated_size(), 1_050_000)
+                    self.assertIn(f"first {answer.height:,} rows", notes[0])
                     self.assertLess(time.monotonic() - started, 5)
         self.assertEqual(self.show("SELECT COUNT(*) AS n FROM self")[0].rows(), [(3,)])     # the connection is free again
 
@@ -66,8 +70,18 @@ class VisitorAnswerTests(unittest.TestCase):
         self.assertIsNone(answer)
         self.assertEqual(len(errors), 1)
         self.assertLess(time.monotonic() - started, 5)
+        self.assertIn("took too long", errors[0])
         self.state.db_connection.close()
         self.assertEqual(self.show("SELECT 1 FROM self")[1], ["Data is loading... Please wait for processing to complete."])
+
+    def test_a_question_that_was_stopped_is_not_asked_again(self) -> None:
+        long = "SELECT a.range AS r FROM self, range(60000) a, range(60000) b WHERE hash(a.range, b.range) = 1"
+        self.state.sql_queries = [("a", "SELECT 1 FROM self"), ("b", long)]
+        with patch.dict(os.environ, {"STATS_SQL_TIMEOUT_S": "0.5"}), _time_limit(self.con, time.monotonic()):
+            self.show(long)
+            time.sleep(0.3)
+        self.assertEqual([one[0] for one in self.state.sql_queries], ["a"])
+        self.assertEqual(self.show("SELECT COUNT(*) AS n FROM self")[0].rows(), [(3,)])
 
 
 if __name__ == "__main__":

@@ -46,7 +46,7 @@ def bridgewebs_address(url: str, params: Dict | None = None) -> str:
             host, port = parsed.hostname or '', parsed.port
         except (requests.RequestException, ValueError) as exc:
             raise ValueError(f"The address can't be read: {exc}") from exc
-        if '@' not in parsed.netloc and port in (None, 80, 443) and (host == BRIDGEWEBS_DOMAIN or host.endswith('.' + BRIDGEWEBS_DOMAIN)):
+        if '@' not in parsed.netloc and ':' not in host and port in (None, 80, 443) and (host == BRIDGEWEBS_DOMAIN or host.endswith('.' + BRIDGEWEBS_DOMAIN)):
             return url
     raise ValueError(f"Only results pages of {BRIDGEWEBS_DOMAIN} are read, e.g. https://www.{BRIDGEWEBS_DOMAIN}/cgi-bin/bwoq/bw.cgi?pid=display_rank&event=...&club=...")
 

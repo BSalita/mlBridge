@@ -20,6 +20,7 @@ import duckdb
 import json
 import platform
 import sys
+from bisect import bisect_right
 from datetime import datetime, timezone
 from typing import Callable, Dict, List, Mapping, Optional, Any, Union
 
@@ -291,13 +292,19 @@ def read_limited(con: Any, query: str, max_rows: int = VISITOR_ANSWER_ROWS, max_
     try:
         for piece in reader:
             rows, size = rows + piece.num_rows, size + piece.nbytes
-            if size > max_bytes:        # a few long cells can fill a piece: only the rows that still fit are kept
-                piece = piece.slice(0, max(0, int(piece.num_rows * (1 - (size - max_bytes) / piece.nbytes))))
+            if size > max_bytes:        # a few long cells can fill a piece: only its first rows that still fit are kept
+                room = max_bytes - (size - piece.nbytes)
+                fit = bisect_right(range(1, piece.num_rows + 1), room, key=lambda n: piece.slice(0, n).nbytes)
+                piece = piece.take(pa.array(range(fit), pa.int64()))       # a copy: a slice would keep the whole piece in memory
             pieces.append(piece)
             if rows > max_rows or size > max_bytes:
                 break
         answer = pl.from_arrow(pa.Table.from_batches(pieces, schema=reader.schema).rename_columns(names))
         return answer.head(max_rows), rows > max_rows or size > max_bytes
+    except (OSError, pa.ArrowException) as exc:
+        if "INTERRUPT Error" in str(exc):       # stopped after its first rows: pyarrow gives DuckDB's error another type
+            raise duckdb.InterruptException(str(exc)) from exc
+        raise
     finally:
         reader.close()
 

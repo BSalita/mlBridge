@@ -46,7 +46,8 @@ class VisitorAnswerTests(unittest.TestCase):
     def test_a_long_answer_is_cut_and_the_page_says_so(self) -> None:
         with patch.object(lib, "read_limited", lambda con, query, read=lib.read_limited: read(con, query, 5000, 1_000_000)):
             for query, rows in (("SELECT range AS r FROM self, range(1000000)", 5000), ("SELECT repeat('x', 1000) AS t FROM self, range(1000000)", 1000),
-                                ("SELECT repeat('x', 400000) AS t FROM self", 2)):
+                                ("SELECT repeat('x', 400000) AS t FROM self", 2),
+                                ("SELECT CASE WHEN range < 9 THEN repeat('x', 400000) ELSE 'y' END AS t FROM self, range(500) ORDER BY range", 2)):
                 with self.subTest(query=query):
                     started = time.monotonic()
                     answer, notes, errors = self.show(query)
@@ -75,13 +76,16 @@ class VisitorAnswerTests(unittest.TestCase):
         self.assertEqual(self.show("SELECT 1 FROM self")[1], ["Data is loading... Please wait for processing to complete."])
 
     def test_a_question_that_was_stopped_is_not_asked_again(self) -> None:
-        long = "SELECT a.range AS r FROM self, range(60000) a, range(60000) b WHERE hash(a.range, b.range) = 1"
-        self.state.sql_queries = [("a", "SELECT 1 FROM self"), ("b", long)]
-        with patch.dict(os.environ, {"STATS_SQL_TIMEOUT_S": "0.5"}), _time_limit(self.con, time.monotonic()):
-            self.show(long)
-            time.sleep(0.3)
-        self.assertEqual([one[0] for one in self.state.sql_queries], ["a"])
-        self.assertEqual(self.show("SELECT COUNT(*) AS n FROM self")[0].rows(), [(3,)])
+        none = "SELECT a.range AS r FROM self, range(60000) a, range(60000) b WHERE hash(a.range, b.range) = 1"
+        some = "SELECT 1 AS r FROM self UNION ALL SELECT a.range FROM range(60000) a, range(60000) b, range(100) c WHERE hash(a.range, b.range, c.range) = 1"
+        for long in (none, some):       # stopped before its first row, and after it
+            with self.subTest(long=long):
+                self.state.sql_queries = [("a", "SELECT 1 FROM self"), ("b", long)]
+                with patch.dict(os.environ, {"STATS_SQL_TIMEOUT_S": "0.5"}), _time_limit(self.con, time.monotonic()):
+                    self.assertIn("took too long", self.show(long)[2][0])
+                    time.sleep(0.3)
+                self.assertEqual([one[0] for one in self.state.sql_queries], ["a"])
+                self.assertEqual(self.show("SELECT COUNT(*) AS n FROM self")[0].rows(), [(3,)])
 
 
 if __name__ == "__main__":

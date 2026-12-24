@@ -1117,21 +1117,22 @@ class PostmortemBase(ABC):
                 else:
                     pdf_player_info = getattr(st.session_state, 'player_id', 'Player')
                 
-                if st.session_state.pdf_link.download_button(
+                pdf_title = chrome_text(
+                    "pdf_title",
+                    "Bridge Game Postmortem Report Personalized for {player}",
+                ).format(player=pdf_player_info)
+                pdf_parts = list(st.session_state.pdf_assets)  # of the report on the screen: the next one refills the list
+
+                # Making the PDF can take longer than everything else in a report, so it is made when the button is clicked.
+                st.session_state.pdf_link.download_button(
                     label=chrome_text("download_pdf", "Download Personalized Report PDF"),
-                    data=streamlitlib.create_pdf(
-                        st.session_state.pdf_assets, 
-                        title=chrome_text(
-                            "pdf_title",
-                            "Bridge Game Postmortem Report Personalized for {player}",
-                        ).format(player=pdf_player_info)
-                    ),
+                    data=lambda: streamlitlib.create_pdf(pdf_parts, title=pdf_title),
                     file_name=f"{getattr(st.session_state, 'session_id', 'session')}-{getattr(st.session_state, 'player_id', 'player')}-morty.pdf",
-                    disabled=len(st.session_state.pdf_assets) == 0,
+                    disabled=len(pdf_parts) == 0,
                     mime='application/octet-stream',
-                    key='personalized_report_download_button'
-                ):
-                    st.warning(chrome_text("pdf_downloaded", "Personalized report downloaded."))
+                    key='personalized_report_download_button',
+                    on_click='ignore',  # the report stays as it is
+                )
             except Exception as e:
                 print(f"Error creating PDF download: {e}")
     

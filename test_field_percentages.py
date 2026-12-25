@@ -6,6 +6,7 @@ import unittest
 import polars as pl
 
 from mlBridge.mlBridgeAugmentLib import (
+    add_board_matchpoint_top,
     add_declarer_percentage,
     add_percentages_against_field,
     compute_dd_score_percentages,
@@ -24,6 +25,21 @@ def board(scores, session=1, section=1, number=1, **columns):
         "Score_NS": scores, "Score_EW": [None if s is None else -s for s in scores], "MP_Top": [n - 1] * n,
         **{name: value if isinstance(value, list) else [value] * n for name, value in columns.items()},
     })
+
+
+class MatchpointTopTests(unittest.TestCase):
+    def test_matchpoints_without_percentages_bring_their_own_top(self):
+        # ACBL's club results: three tables are left of a board with a top of 7.
+        df = add_board_matchpoint_top(board([420, 450, -50], MP_NS=[3.5, 7.0, 0.0], MP_EW=[3.5, 0.0, 7.0]).drop("MP_Top"))
+        self.assertEqual(df["MP_NS"].to_list(), [3.5, 7.0, 0.0])
+        self.assertEqual(df["MP_Top"].to_list(), [7] * 3)
+
+    def test_percentages_of_a_larger_field_are_scaled_to_the_tables_present(self):
+        # FFBridge: one club's three tables of a simultaneous game with 100 others.
+        df = board([420, 450, -50], MP_NS=[50.0, 90.0, 10.0], MP_EW=[50.0, 10.0, 90.0], Pct_NS=[0.5, 0.9, 0.1], Pct_EW=[0.5, 0.1, 0.9])
+        df = add_board_matchpoint_top(df.with_columns(pl.lit(100).alias("MP_Top")))
+        self.assertEqual(df["MP_Top"].to_list(), [2] * 3)
+        self.assertEqual(df["MP_NS"].to_list(), [1.0, 1.8, 0.2])
 
 
 class FieldPercentageTests(unittest.TestCase):

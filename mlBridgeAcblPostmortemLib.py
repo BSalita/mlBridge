@@ -98,8 +98,10 @@ def build_club_postmortem(
     merged = merge_clean_augment_club_dfs(frames, {}, str(player_id))
     if merged is None:
         raise ValueError("Club session could not be normalized")
-    return augment_postmortem_dataframe(
+    augmented = augment_postmortem_dataframe(
         merged, single_dummy_sample_count=single_dummy_sample_count)
+    # Matchpoints such as 4.5 to 0 are above their rounded top (5 of a million results).
+    return augmented.with_columns(pl.col('Pct_NS', 'Pct_EW', 'Declarer_Pct').clip(upper_bound=1))
 
 
 def tournament_section_for_player(

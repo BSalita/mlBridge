@@ -1277,40 +1277,47 @@ def acbldf_to_mldf(df: pl.DataFrame) -> pl.DataFrame:
         if col in df.columns:
             df = df.with_columns(pl.col(col).cast(pl.Float32))
 
-    if 'MP_Top' not in df.columns:
-        # Calculate 'MP_Top'
-        df = df.with_columns([
-            # which is better?
-            #pl.col('MP_NS').count().over('Board').sub().cast(pl.UInt32).alias('MP_Top')
-            pl.col("MP_NS").add(pl.col('MP_EW')).cast(pl.Float64).round(0).cast(pl.UInt32).alias("MP_Top"),
-        ])
+    # A club game comes with ACBL's matchpoints and without percentages. MatchPointAugmenter derives the top and
+    # the percentages from the matchpoints, as for the pipeline's club results. Until 2026-12-25 they were
+    # calculated here; add_board_matchpoint_top then took the matchpoints for those of a larger field and scaled
+    # them down to the tables present (2.83 of 3 became 1.89 of 2).
+    # A game in IMPs has them in the same fields, with a minus on one side: still calculated here.
+    lowest = pl.min_horizontal('MP_NS', 'MP_EW').min()
+    club_matchpoints = 'Pct_NS' not in df.columns and df.select(lowest.ge(0).fill_null(False)).item()
+    if not club_matchpoints:
+        if 'MP_Top' not in df.columns:
+            # Calculate 'MP_Top'
+            df = df.with_columns([
+                # which is better?
+                #pl.col('MP_NS').count().over('Board').sub().cast(pl.UInt32).alias('MP_Top')
+                pl.col("MP_NS").add(pl.col('MP_EW')).cast(pl.Float64).round(0).cast(pl.UInt32).alias("MP_Top"),
+            ])
 
-    # Calculate percentages. strange values and with multiple section computations. Can't all be director's adjustments?
-    # todo: Shouldn't this be done in mlBridgeAugmentLib?
-    if 'Pct_NS' not in df.columns and 'Pct_EW' not in df.columns:
-        df = df.with_columns([
-            (pl.col('MP_NS') / pl.col('MP_Top')).cast(pl.Float32).alias('Pct_NS'),
-            #(pl.col('MP_EW').cast(pl.Float32) / pl.col('MP_Top')).alias('Pct_EW')
-        ])
-        df = df.with_columns([
-            pl.when(pl.col('Pct_NS') > 1).then(1).otherwise(pl.col('Pct_NS')).alias('Pct_NS'),
-            #pl.when(pl.col('Pct_EW') > 1).then(1).otherwise(pl.col('Pct_EW')).alias('Pct_EW')
-        ])
-        df = df.with_columns([
-            (1 - pl.col('Pct_NS')).cast(pl.Float32).alias('Pct_EW'),
-        ])
-    else:   
-        # Cap percentages at 1
-        # todo: is > 1 really a thing?
-        df = df.with_columns([
-            pl.when(pl.col('Pct_NS') > 1).then(1).otherwise(pl.col('Pct_NS')).alias('Pct_NS'),
-            pl.when(pl.col('Pct_EW') > 1).then(1).otherwise(pl.col('Pct_EW')).alias('Pct_EW')
-        ])
-        # I've seen some seemingly correct Pct_NS but null for Pct_EW. Mystery. Can't all be director's adjustments?
-        df = df.with_columns([
-            (1 - pl.col('Pct_NS')).cast(pl.Float32).alias('Pct_EW'),
-        ])
-
+        # Calculate percentages. strange values and with multiple section computations. Can't all be director's adjustments?
+        # todo: Shouldn't this be done in mlBridgeAugmentLib?
+        if 'Pct_NS' not in df.columns and 'Pct_EW' not in df.columns:
+            df = df.with_columns([
+                (pl.col('MP_NS') / pl.col('MP_Top')).cast(pl.Float32).alias('Pct_NS'),
+                #(pl.col('MP_EW').cast(pl.Float32) / pl.col('MP_Top')).alias('Pct_EW')
+            ])
+            df = df.with_columns([
+                pl.when(pl.col('Pct_NS') > 1).then(1).otherwise(pl.col('Pct_NS')).alias('Pct_NS'),
+                #pl.when(pl.col('Pct_EW') > 1).then(1).otherwise(pl.col('Pct_EW')).alias('Pct_EW')
+            ])
+            df = df.with_columns([
+                (1 - pl.col('Pct_NS')).cast(pl.Float32).alias('Pct_EW'),
+            ])
+        else:   
+            # Cap percentages at 1
+            # todo: is > 1 really a thing?
+            df = df.with_columns([
+                pl.when(pl.col('Pct_NS') > 1).then(1).otherwise(pl.col('Pct_NS')).alias('Pct_NS'),
+                pl.when(pl.col('Pct_EW') > 1).then(1).otherwise(pl.col('Pct_EW')).alias('Pct_EW')
+            ])
+            # I've seen some seemingly correct Pct_NS but null for Pct_EW. Mystery. Can't all be director's adjustments?
+            df = df.with_columns([
+                (1 - pl.col('Pct_NS')).cast(pl.Float32).alias('Pct_EW'),
+            ])
 
     # Function to transform names into "first last" format
     def last_first_to_first_last(name):

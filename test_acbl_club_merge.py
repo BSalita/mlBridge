@@ -7,6 +7,7 @@ import unittest
 import polars as pl
 
 from mlBridge import mlBridgeAcblLib as acbl  # src/ on PYTHONPATH
+from mlBridge.mlBridgeAugmentLib import add_board_matchpoint_top, add_percentage_scores
 
 STAMPS = {"created_at": "2026-01-01 00:00:00", "updated_at": "2026-01-01 00:00:00"}
 MADE = {**STAMPS, "transaction_date": "2026-01-01 00:00:00"}
@@ -65,6 +66,31 @@ class ClubMergeTests(unittest.TestCase):
         self.assertEqual(merged["event_club_name"].unique().to_list(), ["Club"])
         self.assertEqual(merged["name"].unique().to_list(), ["Open Pairs"])
         self.assertEqual(sorted(merged["Player_Name_N"].unique()), ["First Last10", "First Last20"])
+
+    def merged(self, *matchpoints: tuple) -> pl.DataFrame:
+        """The game with these (N-S, E-W) matchpoints on both boards."""
+        data = session()
+        for board in data["sessions"][0]["sections"][0]["boards"]:
+            for result, (ns, ew) in zip(board["board_results"], matchpoints):
+                result.update(ns_match_points=ns, ew_match_points=ew)
+        with contextlib.redirect_stdout(io.StringIO()):
+            return acbl.merge_clean_augment_club_dfs(acbl.create_club_dfs(data), {}, "1010")
+
+    def test_matchpoints_and_top_stay_acbls_own(self) -> None:
+        # Two results are left of a board with a top of 3, and the second pair of results was adjusted.
+        merged = self.merged(("2.83", "0.17"), ("1.80", "1.80"))
+        out = add_percentage_scores(add_board_matchpoint_top(merged)).filter(pl.col("Board") == 1)
+        got = [[round(v, 3) for v in row] for row in out.select("MP_NS", "MP_EW", "MP_Top", "Pct_NS", "Pct_EW").rows()]
+        self.assertEqual(got, [[2.83, 0.17, 3, 0.943, 0.057], [1.8, 1.8, 4, 0.45, 0.45]])
+
+    def test_a_game_in_imps_is_left_as_it_was(self) -> None:
+        merged = self.merged(("5", "-5"), ("-2", "2"))
+        self.assertTrue({"MP_Top", "Pct_NS", "Pct_EW"} <= set(merged.columns))
+        self.assertEqual(add_board_matchpoint_top(merged).height, 4)
+
+    def test_a_game_without_matchpoints_keeps_its_rows_and_a_top(self) -> None:
+        out = add_board_matchpoint_top(self.merged((None, None), (None, None)))
+        self.assertEqual(out["MP_Top"].to_list(), [1] * 4)
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import re
 import threading
 from typing import Any, Dict, Optional
 
@@ -101,6 +102,10 @@ class NoReport(ValueError):
         self.reason = reason
 
 
+_ONE_WINNER = (
+    "one_winner",
+    "in a one-winner (Howell) game, pairs sit both North-South and East-West, and a report covers only one direction",
+)
 _TEAM_GAME = ("not_a_pair_game", "it is a team game, and reports are made for pair games only")
 _NO_REPORT_TYPES = {
     "TEAMS": _TEAM_GAME,
@@ -125,31 +130,57 @@ def _texts(tables: Dict[str, pl.DataFrame], name: str, *columns: str) -> list[tu
     return table.with_columns(missing).select(pl.col(columns).cast(pl.Utf8)).rows()
 
 
+def _pair_changes_sides(listed: set, seated: set) -> bool:
+    """Whether a pair sits on the other side than ACBL's list says, under a number that no pair of that side has.
+
+    listed and seated: (side, pair number). Clubs that write "10-EW" mean number 10.
+    """
+    def numbers(seats: set) -> set:
+        return {(side, digits[0]) for side, number in seats if (digits := re.match(r"\d+", str(number)))}
+
+    listed, other = numbers(listed), {"NS": "EW", "EW": "NS"}
+    return any((other[side], number) in listed for side, number in numbers(seated) - listed)
+
+
 def why_no_club_report(tables: Dict[str, pl.DataFrame], player_id: Any = None) -> Optional[NoReport]:
     """Why a club game has no report for this player, or None when one can be made.
 
     Judged on the player's own section. For a player who is not in ACBL's list there is a reason only
     if it holds for every section. A table that is not there (instead of empty) says nothing: the live
     server has no board results of past games, only ACBL's lists of events, sections and pairs.
+
+    One-winner (Howell) games have no report on purpose (user's decision, 2026-12-23). Mostly ACBL gives
+    their pairs no direction. Where it does, two signs together tell them, as in step 2b of the pipeline:
+    all pairs are ranked in one list (winner_type 1), and a pair changes sides. Each sign alone also fits
+    some two-winner games.
     """
-    for (event_type,) in _texts(tables, "event", "type"):
+    one_ranking = False
+    for event_type, winner_type in _texts(tables, "event", "type", "winner_type"):
+        one_ranking = winner_type == "1"
         if (by_type := why_no_report_for_type(event_type)) is not None:
             return by_type
 
     pairs = _texts(tables, "pair_summaries", "id", "section_id", "percentage")
+    listed: Dict[Any, set] = {}
+    for section, side, number in _texts(tables, "pair_summaries", "section_id", "direction", "pair_number"):
+        listed.setdefault(section, set()).update({(side, number)} if side else ())
     players = _texts(tables, "players", "pair_summary_id", "id_number")
     own = {pair for pair, number in players if number == str(player_id).strip()}
     mine = [pair for pair in pairs if pair[0] in own]
     section_of = dict(_texts(tables, "boards", "id", "section_id"))
     contracts: Dict[Any, set] = {}
-    for board, contract in _texts(tables, "board_results", "board_id", "contract"):
+    seated: Dict[Any, set] = {}
+    for board, contract, ns, ew in _texts(tables, "board_results", "board_id", "contract", "ns_pair", "ew_pair"):
         contracts.setdefault(section_of.get(board), set()).add(contract)
+        seated.setdefault(section_of.get(board), set()).update({("NS", ns), ("EW", ew)})
     if "hand_records" in tables:
         deals = any(deal for (deal,) in _texts(tables, "hand_records", "board_record_string"))
     else:       # "SHUFFLE" or nothing instead of a number: the club did not deal from a hand record
         deals = any(str(number).isdigit() for (number,) in _texts(tables, "sessions", "hand_record_id"))
 
     def why_not(section: Any) -> Optional[tuple]:
+        if not listed[section] or one_ranking and _pair_changes_sides(listed[section], seated.get(section, set())):
+            return _ONE_WINNER
         if "board_results" in tables and section not in contracts:
             return "no_board_results", "ACBL has only the final scores, not the results of each board"
         if not deals:
@@ -164,6 +195,25 @@ def why_no_club_report(tables: Dict[str, pl.DataFrame], player_id: Any = None) -
         return None
     percentages = {percentage for *_pair, percentage in mine}
     return NoReport(*reasons.pop(), percentages.pop() if len(percentages) == 1 else None)
+
+
+def why_no_stored_report(report: pl.DataFrame, player_id: Any) -> Optional[NoReport]:
+    """The same for a club report that is stored: one from before one-winner games were left out has only half of the pair's boards."""
+    player = str(player_id).strip()
+    sides = {"NS": ("Player_ID_N", "Player_ID_S"), "EW": ("Player_ID_E", "Player_ID_W")}
+    seats = [
+        (section, side, number, direction, percentage, player in people)
+        for side, players in sides.items()
+        for winner_type, section, number, direction, percentage, *people in _texts(
+            {"report": report}, "report", "winner_type", "section_name", f"Pair_Number_{side}", f"direction_{side}", f"percentage_{side}", *players)
+        if winner_type == "1"
+    ]
+    mine = {section for section, *_seat, own in seats if own}
+    seated = {(side, number) for section, side, number, *_ in seats if section in mine}
+    listed = {(side, number) for section, side, number, direction, *_ in seats if section in mine and direction}
+    if not _pair_changes_sides(listed, seated):
+        return None
+    return NoReport(*_ONE_WINNER, next(percentage for *_seat, percentage, own in seats if own))
 
 
 def build_club_postmortem(

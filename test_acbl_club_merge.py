@@ -182,6 +182,42 @@ class NoReportTests(unittest.TestCase):
         self.assertIn("does not have the contracts", self.answer(data, "2010"))
         self.assertEqual(self.answer(data, "999"), "a report")      # not in the lists: nothing holds for all sections
 
+    def test_one_winner_games(self) -> None:
+        """Pair 2 of the N-S side sits E-W on the second board. The report would show half of its boards."""
+        why = ("There is no report for this game: in a one-winner (Howell) game, pairs sit both North-South and East-West, "
+               "and a report covers only one direction. ACBL's official result is 50.00%.")
+        for form, winner_type, directions, expected in (
+            ("{}", 1, True, why), ("{}-{}", 1, True, why), ("{}", 1, False, why),
+            ("{}", 2, True, "a report"),        # a two-winner game with a switched round
+        ):
+            data = session()
+            pairs, results = parts(data)
+            for pair, number in zip(pairs, (1, 2, 3, 4)):
+                pair.update(pair_number=form.format(number, pair["direction"]), direction=pair["direction"] if directions else None)
+            for result, (ns, ew) in zip(results, ((1, 3), (2, 4), (1, 2), (3, 4))):
+                result.update(ns_pair=form.format(ns, "NS"), ew_pair=form.format(ew, "EW"))
+            data["winner_type"] = winner_type
+            for player in ("1020", "999"):       # of pair 2, and one who is not in the lists
+                with self.subTest(form=form, winner_type=winner_type, directions=directions, player=player):
+                    self.assertEqual(self.answer(data, player), expected if player == "1020" else expected.split(" ACBL's")[0])
+
+            # A report of such a game that is stored already has rows without the pair's own names.
+            tables = acbl.create_club_dfs(data)
+            with contextlib.redirect_stdout(io.StringIO()):
+                stored = postmortem.why_no_stored_report(acbl.merge_clean_augment_club_dfs(tables, {}, "1020"), "1020")
+            self.assertEqual(str(stored), why if winner_type == 1 and directions else "None")
+            # Without the board results only the missing directions tell.
+            lists = {name: tables[name] for name in ("event", "sessions", "sections", "pair_summaries", "players")}
+            self.assertEqual(postmortem.why_no_club_report(lists, "1020") is not None, not directions)
+
+    def test_a_two_winner_game_in_one_list(self) -> None:
+        """Ranked in one list, but every pair keeps its side. Both sides have a pair 1 and a pair 2."""
+        data = session()
+        data["winner_type"] = 1
+        self.assertEqual(self.answer(data), "a report")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertIsNone(postmortem.why_no_stored_report(merged(data), "1010"))
+
     def test_other_games_than_pair_games(self) -> None:
         data = session()
         data["type"] = "INDIVIDUAL"

@@ -90,16 +90,19 @@ def augment_postmortem_dataframe(
 
 
 class NoReport(ValueError):
-    """No report can be made of this game, however often it is asked for. The text tells the reader why."""
+    """No report can be made of this game. The text tells the reader why."""
 
-    def __init__(self, reason: str, why: str, percentage: Optional[str] = None) -> None:
-        """percentage: the pair's result in ACBL's list, as ACBL writes it."""
+    def __init__(self, reason: str, why: str, percentage: Optional[str] = None, may_come: bool = False) -> None:
+        """percentage: the pair's result in ACBL's list, as ACBL writes it.
+        may_come: only something that a club can still send is missing, so ACBL's page may have it later.
+        """
         text = f"There is no report for this game: {why}."
         with contextlib.suppress(TypeError, ValueError):
             if float(percentage) > 0:
                 text += f" ACBL's official result is {float(percentage):.2f}%."
         super().__init__(text)
         self.reason = reason
+        self.may_come = may_come
 
 
 _ONE_WINNER = (
@@ -199,7 +202,8 @@ def why_no_club_report(tables: Dict[str, pl.DataFrame], player_id: Any = None) -
     if len(reasons) != 1 or None in reasons:
         return None
     percentages = {percentage for *_pair, percentage in mine}
-    return NoReport(*reasons.pop(), percentages.pop() if len(percentages) == 1 else None)
+    why = reasons.pop()
+    return NoReport(*why, percentages.pop() if len(percentages) == 1 else None, may_come=why != _ONE_WINNER)
 
 
 def why_no_stored_report(report: pl.DataFrame, player_id: Any) -> Optional[NoReport]:

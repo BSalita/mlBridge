@@ -164,6 +164,22 @@ class NoReportTests(unittest.TestCase):
             pair["percentage"] = "0"            # an IMP game
         self.assertEqual(self.answer(data), why)
 
+    def test_what_the_club_can_still_send(self) -> None:
+        """Hands, results and contracts can come later. A team game stays one, and so does a one-winner game."""
+        def missing(**change) -> bool:
+            data = session()
+            data.update(change)
+            data["sessions"][0].update(hand_records=[], hand_record_id="SHUFFLE")
+            return postmortem.why_no_club_report(acbl.create_club_dfs(data), "1010").may_come
+
+        self.assertIs(missing(), True)
+        self.assertIs(missing(type="TEAMS"), False)
+        self.assertIs(missing(type="HOME_STYLE_PAIRS"), False)
+        data = session()
+        for pair in parts(data)[0]:
+            pair["direction"] = None
+        self.assertIs(postmortem.why_no_club_report(acbl.create_club_dfs(data), "1010").may_come, False)
+
     def test_a_board_without_a_deal(self) -> None:
         """The club played more boards than its hand record has: the report is made without them."""
         data = session()

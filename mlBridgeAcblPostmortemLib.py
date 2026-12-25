@@ -88,13 +88,94 @@ def augment_postmortem_dataframe(
     return augmented.with_columns(pl.col(pl.Float64).cast(pl.Float32))
 
 
+class NoReport(ValueError):
+    """No report can be made of this game, however often it is asked for. The text tells the reader why."""
+
+    def __init__(self, reason: str, why: str, percentage: Optional[str] = None) -> None:
+        """percentage: the pair's result in ACBL's list, as ACBL writes it."""
+        text = f"There is no report for this game: {why}."
+        with contextlib.suppress(TypeError, ValueError):
+            if float(percentage) > 0:
+                text += f" ACBL's official result is {float(percentage):.2f}%."
+        super().__init__(text)
+        self.reason = reason
+
+
+_TEAM_GAME = ("not_a_pair_game", "it is a team game, and reports are made for pair games only")
+_NO_REPORT_TYPES = {
+    "TEAMS": _TEAM_GAME,
+    "BAM": _TEAM_GAME,
+    "INDIVIDUAL": ("not_a_pair_game", "it is an individual game, and reports are made for pair games only"),
+    "HOME_STYLE_PAIRS": ("no_board_results", "it is a home-style game, and ACBL has only the results of the matches, not of each board"),
+}
+
+
+def why_no_report_for_type(event_type: Any) -> Optional[NoReport]:
+    """The answer for games of a type that never has a report; None for the usual pair games."""
+    why = _NO_REPORT_TYPES.get(str(event_type).upper())
+    return NoReport(*why) if why else None
+
+
+def _texts(tables: Dict[str, pl.DataFrame], name: str, *columns: str) -> list[tuple]:
+    """These columns of a table as text, row by row. A column that the table does not have is None."""
+    table = tables.get(name)
+    if table is None or table.is_empty():
+        return []
+    missing = [pl.lit(None).alias(column) for column in columns if column not in table.columns]
+    return table.with_columns(missing).select(pl.col(columns).cast(pl.Utf8)).rows()
+
+
+def why_no_club_report(tables: Dict[str, pl.DataFrame], player_id: Any = None) -> Optional[NoReport]:
+    """Why a club game has no report for this player, or None when one can be made.
+
+    Judged on the player's own section. For a player who is not in ACBL's list there is a reason only
+    if it holds for every section. A table that is not there (instead of empty) says nothing: the live
+    server has no board results of past games, only ACBL's lists of events, sections and pairs.
+    """
+    for (event_type,) in _texts(tables, "event", "type"):
+        if (by_type := why_no_report_for_type(event_type)) is not None:
+            return by_type
+
+    pairs = _texts(tables, "pair_summaries", "id", "section_id", "percentage")
+    players = _texts(tables, "players", "pair_summary_id", "id_number")
+    own = {pair for pair, number in players if number == str(player_id).strip()}
+    mine = [pair for pair in pairs if pair[0] in own]
+    section_of = dict(_texts(tables, "boards", "id", "section_id"))
+    contracts: Dict[Any, set] = {}
+    for board, contract in _texts(tables, "board_results", "board_id", "contract"):
+        contracts.setdefault(section_of.get(board), set()).add(contract)
+    if "hand_records" in tables:
+        deals = any(deal for (deal,) in _texts(tables, "hand_records", "board_record_string"))
+    else:       # "SHUFFLE" or nothing instead of a number: the club did not deal from a hand record
+        deals = any(str(number).isdigit() for (number,) in _texts(tables, "sessions", "hand_record_id"))
+
+    def why_not(section: Any) -> Optional[tuple]:
+        if "board_results" in tables and section not in contracts:
+            return "no_board_results", "ACBL has only the final scores, not the results of each board"
+        if not deals:
+            return "no_deals", "ACBL does not have the hands, and a report needs them"
+        # A passed-out board alone can be there without its contract: its score says PASS.
+        if "board_results" in tables and contracts[section] <= {None, "", "PASS"}:
+            return "no_contracts", "ACBL does not have the contracts, and a report needs them"
+        return None
+
+    reasons = {why_not(section) for _pair, section, _percentage in mine or pairs}
+    if len(reasons) != 1 or None in reasons:
+        return None
+    percentages = {percentage for *_pair, percentage in mine}
+    return NoReport(*reasons.pop(), percentages.pop() if len(percentages) == 1 else None)
+
+
 def build_club_postmortem(
     frames: Dict[str, pl.DataFrame],
     player_id: str,
     *,
     single_dummy_sample_count: int = 40,
 ) -> pl.DataFrame:
-    """Build a fully augmented club postmortem from flat session frames."""
+    """Build a fully augmented club postmortem from flat session frames. NoReport when there can be none."""
+    no_report = why_no_club_report(frames, player_id)
+    if no_report is not None:
+        raise no_report
     merged = merge_clean_augment_club_dfs(frames, {}, str(player_id))
     if merged is None:
         raise ValueError("Club session could not be normalized")

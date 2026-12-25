@@ -1,12 +1,14 @@
-"""merge_clean_augment_club_dfs must not copy the nested session onto every board result."""
+"""The live build of a club game from ACBL's session JSON, up to the merged table."""
 
 import contextlib
 import io
 import unittest
+from unittest.mock import patch
 
 import polars as pl
 
 from mlBridge import mlBridgeAcblLib as acbl  # src/ on PYTHONPATH
+from mlBridge import mlBridgeAcblPostmortemLib as postmortem
 from mlBridge.mlBridgeAugmentLib import add_board_matchpoint_top, add_percentage_scores
 
 STAMPS = {"created_at": "2026-01-01 00:00:00", "updated_at": "2026-01-01 00:00:00"}
@@ -116,6 +118,84 @@ class ClubMergeTests(unittest.TestCase):
     def test_a_game_without_matchpoints_keeps_its_rows_and_a_top(self) -> None:
         out = add_board_matchpoint_top(self.merged((None, None), (None, None)))
         self.assertEqual(out["MP_Top"].to_list(), [1] * 4)
+
+
+def quick_augment(merged: pl.DataFrame, **_) -> pl.DataFrame:
+    """In place of the slow part of the build, which adds the percentages."""
+    return merged.with_columns(pl.lit(0.5).alias(name) for name in ("Pct_NS", "Pct_EW", "Declarer_Pct"))
+
+
+class NoReportTests(unittest.TestCase):
+    """A game without a report gets one sentence, for the reader's own section."""
+
+    def answer(self, data: dict, player: str = "1010") -> str:
+        """The sentence, or "a report" when one is made."""
+        tables = acbl.create_club_dfs(data)
+        with contextlib.redirect_stdout(io.StringIO()), patch.object(postmortem, "augment_postmortem_dataframe", side_effect=quick_augment):
+            try:
+                self.assertGreater(postmortem.build_club_postmortem(tables, player).height, 0)
+            except postmortem.NoReport as why:
+                return str(why)
+        return "a report"
+
+    def test_what_a_report_needs(self) -> None:
+        def no_results(section: dict) -> None:
+            section["boards"] = []
+
+        def no_contracts(section: dict) -> None:
+            for board in section["boards"]:
+                for result in board["board_results"]:
+                    result.update(contract=None, declarer=None)
+            section["boards"][0]["board_results"][0].update(ns_score="PASS", ew_score="PASS")     # a passed-out board shows without its contract
+
+        for take_away, why in (
+            (no_results, "ACBL has only the final scores, not the results of each board"),
+            (no_contracts, "ACBL does not have the contracts, and a report needs them"),
+        ):
+            data = session()
+            take_away(data["sessions"][0]["sections"][0])
+            self.assertEqual(self.answer(data), f"There is no report for this game: {why}. ACBL's official result is 50.00%.")
+        data = session()
+        self.assertEqual(self.answer(data), "a report")
+        data["sessions"][0].update(hand_records=[], hand_record_id="SHUFFLE")
+        why = "There is no report for this game: ACBL does not have the hands, and a report needs them."
+        self.assertEqual(self.answer(data), f"{why} ACBL's official result is 50.00%.")
+        for pair in parts(data)[0]:
+            pair["percentage"] = "0"            # an IMP game
+        self.assertEqual(self.answer(data), why)
+
+    def test_only_the_own_section_counts(self) -> None:
+        """Section B has no contracts. Its players get the sentence, the others the report."""
+        data, second = session(), session()
+        section = second["sessions"][0]["sections"][0]
+        section.update(id=21, name="B")
+        for pair in section["pair_summaries"]:
+            pair.update(id=pair["id"] + 10, section_id=21)
+            for player in pair["players"]:
+                player.update(pair_summary_id=pair["id"], id_number=str(int(player["id_number"]) + 1000))
+        for board in section["boards"]:
+            board.update(id=board["id"] + 10, section_id=21)
+            for result in board["board_results"]:
+                result.update(id=result["id"] + 1000, board_id=board["id"], contract=None)
+        data["sessions"][0]["sections"].append(section)
+        self.assertEqual(self.answer(data, "1010"), "a report")
+        self.assertIn("does not have the contracts", self.answer(data, "2010"))
+        self.assertEqual(self.answer(data, "999"), "a report")      # not in the lists: nothing holds for all sections
+
+    def test_other_games_than_pair_games(self) -> None:
+        data = session()
+        data["type"] = "INDIVIDUAL"
+        self.assertEqual(self.answer(data), "There is no report for this game: it is an individual game, and reports are made for pair games only.")
+        self.assertIn("it is a team game", str(postmortem.why_no_report_for_type("TEAMS")))
+        self.assertIn("only the results of the matches", str(postmortem.why_no_report_for_type("HOME_STYLE_PAIRS")))
+        self.assertIsNone(postmortem.why_no_report_for_type("PAIRS"))
+
+    def test_the_lists_alone_tell_of_missing_hands(self) -> None:
+        """The live server has no board results of past games, only ACBL's lists."""
+        lists = {name: table for name, table in acbl.create_club_dfs(session()).items() if name not in ("boards", "board_results", "hand_records")}
+        self.assertIsNone(postmortem.why_no_club_report(lists, "1010"))
+        lists["sessions"] = lists["sessions"].with_columns(pl.lit("SHUFFLE").alias("hand_record_id"))
+        self.assertEqual(postmortem.why_no_club_report(lists, "1010").reason, "no_deals")
 
 
 if __name__ == "__main__":

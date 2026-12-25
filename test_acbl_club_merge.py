@@ -52,7 +52,32 @@ def session() -> dict:
     }
 
 
+def merged(data: dict) -> pl.DataFrame:
+    with contextlib.redirect_stdout(io.StringIO()):
+        return acbl.merge_clean_augment_club_dfs(acbl.create_club_dfs(data), {}, "1010")
+
+
+def parts(data: dict) -> tuple[list, list]:
+    """(the section's pairs, its board results), to change them in a test."""
+    section = data["sessions"][0]["sections"][0]
+    return section["pair_summaries"], [result for board in section["boards"] for result in board["board_results"]]
+
+
 class ClubMergeTests(unittest.TestCase):
+    def test_a_direction_behind_the_pair_number(self) -> None:
+        """Some clubs write "2-EW" for pair 2, in the list of pairs and at the tables."""
+        data = session()
+        pairs, results = parts(data)
+        for pair in pairs:
+            pair["pair_number"] += f"-{pair['direction']}"
+        for result in results:
+            result["ns_pair"] += "-NS"
+            result["ew_pair"] += "-EW"
+        named, plain = merged(data), merged(session())
+        same = ["Board", "Table", "Pair_Number_NS", "Pair_Number_EW", *(f"Player_Name_{seat}" for seat in "NESW"), "MP_NS"]
+        self.assertEqual(named.select(same).rows(), plain.select(same).rows())
+        self.assertEqual(sorted(set(named["Pair_Number_EW"])), [1, 2])
+
     def test_nested_event_columns_stay_out_of_the_rows(self) -> None:
         with contextlib.redirect_stdout(io.StringIO()):
             frames = acbl.create_club_dfs(session())

@@ -1082,8 +1082,9 @@ def merge_clean_augment_club_dfs(dfs, sd_cache_d, acbl_number, one_winner=False)
         #pl.col('Final_Standing_NS').cast(pl.Float32), # Final_Standing_NS is not a column in the data. use percentage instead?
         #pl.col('Final_Standing_EW').cast(pl.Float32), # Final_Standing_EW is not a column in the data. use percentage instead?
         pl.col('hand_record_id').cast(pl.Int64),
-        pl.col('Pair_Number_NS').cast(pl.UInt8),
-        pl.col('Pair_Number_EW').cast(pl.UInt8),
+        # Some clubs write the direction behind the number ("10-EW"). Only the number counts, as in step 2b.
+        pl.col('Pair_Number_NS').cast(pl.Utf8).str.extract(r'^(\d+)', 1).cast(pl.UInt8),
+        pl.col('Pair_Number_EW').cast(pl.Utf8).str.extract(r'^(\d+)', 1).cast(pl.UInt8),
         pl.col('pair_summary_id_NS').alias('pair_summary_id_ns'), # todo: remove this alias after ai model is updated to use pair_summary_id
         pl.col('pair_summary_id_EW').alias('pair_summary_id_ew'), # todo: remove this alias after ai model is updated to use pair_summary_id
     ])

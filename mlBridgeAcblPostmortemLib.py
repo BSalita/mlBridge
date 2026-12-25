@@ -167,23 +167,28 @@ def why_no_club_report(tables: Dict[str, pl.DataFrame], player_id: Any = None) -
     players = _texts(tables, "players", "pair_summary_id", "id_number")
     own = {pair for pair, number in players if number == str(player_id).strip()}
     mine = [pair for pair in pairs if pair[0] in own]
-    section_of = dict(_texts(tables, "boards", "id", "section_id"))
+    board_of = {board: (section, number) for board, section, number in _texts(tables, "boards", "id", "section_id", "board_number")}
     contracts: Dict[Any, set] = {}
     seated: Dict[Any, set] = {}
+    played: Dict[Any, set] = {}
     for board, contract, ns, ew in _texts(tables, "board_results", "board_id", "contract", "ns_pair", "ew_pair"):
-        contracts.setdefault(section_of.get(board), set()).add(contract)
-        seated.setdefault(section_of.get(board), set()).update({("NS", ns), ("EW", ew)})
-    if "hand_records" in tables:
-        deals = any(deal for (deal,) in _texts(tables, "hand_records", "board_record_string"))
-    else:       # "SHUFFLE" or nothing instead of a number: the club did not deal from a hand record
-        deals = any(str(number).isdigit() for (number,) in _texts(tables, "sessions", "hand_record_id"))
+        section, number = board_of.get(board, (None, None))
+        contracts.setdefault(section, set()).add(contract)
+        seated.setdefault(section, set()).update({("NS", ns), ("EW", ew)})
+        played.setdefault(section, set()).add(number)
+    dealt = {number for number, deal in _texts(tables, "hand_records", "board", "board_record_string") if deal}
+
+    def has_deals(section: Any) -> bool:
+        if "hand_records" not in tables:    # "SHUFFLE" or nothing instead of a number: the club did not deal from a hand record
+            return any(str(number).isdigit() for (number,) in _texts(tables, "sessions", "hand_record_id"))
+        return bool(played.get(section, dealt) & dealt)
 
     def why_not(section: Any) -> Optional[tuple]:
         if not listed[section] or one_ranking and _pair_changes_sides(listed[section], seated.get(section, set())):
             return _ONE_WINNER
         if "board_results" in tables and section not in contracts:
             return "no_board_results", "ACBL has only the final scores, not the results of each board"
-        if not deals:
+        if not has_deals(section):
             return "no_deals", "ACBL does not have the hands, and a report needs them"
         # A passed-out board alone can be there without its contract: its score says PASS.
         if "board_results" in tables and contracts[section] <= {None, "", "PASS"}:
@@ -229,6 +234,8 @@ def build_club_postmortem(
     merged = merge_clean_augment_club_dfs(frames, {}, str(player_id))
     if merged is None:
         raise ValueError("Club session could not be normalized")
+    # Clubs play more boards than their hand record has. Those are left out, as in the published games.
+    merged = merged.filter(pl.col('PBN').is_not_null())
     augmented = augment_postmortem_dataframe(
         merged, single_dummy_sample_count=single_dummy_sample_count)
     # Matchpoints such as 4.5 to 0 are above their rounded top (5 of a million results).

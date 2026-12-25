@@ -164,6 +164,19 @@ class NoReportTests(unittest.TestCase):
             pair["percentage"] = "0"            # an IMP game
         self.assertEqual(self.answer(data), why)
 
+    def test_a_board_without_a_deal(self) -> None:
+        """The club played more boards than its hand record has: the report is made without them."""
+        data = session()
+        del data["sessions"][0]["hand_records"][1]
+        with contextlib.redirect_stdout(io.StringIO()), patch.object(postmortem, "augment_postmortem_dataframe", side_effect=quick_augment):
+            report = postmortem.build_club_postmortem(acbl.create_club_dfs(data), "1010")
+        self.assertEqual(report["Board"].to_list(), [1, 1])
+        self.assertEqual(report["PBN"].null_count(), 0)
+
+        # Hands of other boards only, as if there were none.
+        data["sessions"][0]["hand_records"][0]["board"] = 7
+        self.assertIn("ACBL does not have the hands", self.answer(data))
+
     def test_only_the_own_section_counts(self) -> None:
         """Section B has no contracts. Its players get the sentence, the others the report."""
         data, second = session(), session()
